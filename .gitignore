@@ -498,3 +498,5 @@ FodyWeavers.xsd
 *.msm
 *.msp
 
+InternalUtility/
+x64/
