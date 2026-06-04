@@ -368,7 +368,7 @@ namespace xocore {
 	inline tReaderDtor* fReaderDtor = nullptr;
 
 	//идут в паре. Можно найти в конце ui/test_layouts/*.xml
-	using tMemoryDeallocate = char __fastcall (__int64 a1, void* block, __int64 a3, __int64 a4);
+	using tMemoryDeallocate = char __fastcall (__int64 a1, void* block);
 	inline tMemoryDeallocate* fMemoryDeallocate = nullptr;
 	using tMemoryDeallocateFeature = __int64* __fastcall (void* a1);
 	inline tMemoryDeallocateFeature* fMemoryDeallocateFeature = nullptr;

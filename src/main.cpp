@@ -418,6 +418,13 @@ void InstallExceptionHandlers()
 xocore::tGpuFeatureLevel* ftr_orig = nullptr;
 
 void PauseHostThreads(bool pause) {
+	if (pause == true) {
+	printf("pausing crossout threads..\n");
+	}
+	else {
+	printf("resuming crossout threads..\n");
+
+	}
 	DWORD currentProcessId = GetCurrentProcessId();
 	DWORD currentThreadId = GetCurrentThreadId(); // Исключаем тот поток, в котором сейчас находимся
 	HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -804,17 +811,24 @@ struct SearchData {
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
 	SearchData* data = (SearchData*)lParam;
 
+	DWORD windowPid = 0;
+	GetWindowThreadProcessId(hwnd, &windowPid);
+
+	// Опрашиваем только окна НАШЕГО процесса
+	if (windowPid != GetCurrentProcessId()) {
+		return TRUE;
+	}
+
 	int length = GetWindowTextLength(hwnd);
 	if (length == 0) return TRUE;
 
 	std::wstring title;
 	title.resize(length + 1);
-
 	GetWindowText(hwnd, &title[0], length + 1);
 
 	if (title.find(data->target) != std::wstring::npos) {
 		data->foundHandle = hwnd;
-		return FALSE;
+		return FALSE; // Нашли, стоп
 	}
 
 	return TRUE;
@@ -957,9 +971,10 @@ void UtilityMainThread(const HMODULE instance) noexcept {
 		reinterpret_cast<LPTHREAD_START_ROUTINE>(SpawnNetScrap),
 		instance, NULL, nullptr
 	);
-	PauseHostThreads(true);
+	
 	SyncMods();
-	PauseHostThreads(false);
+	
+	micro::g_SyncCompleted.store(true);
 
 	NetcoreSetup();
 
@@ -1023,13 +1038,14 @@ void CreateConsole() {
 	std::ios::sync_with_stdio(true);
 
 	std::cout << R"(
+							yaraz.axyejl
        ________  __          __                .__        
   ____ \_____  \|  | _______/  |_  ____   ____ |__|__  ___
  /    \  _(__  <|  |/ /  _ \   __\/  _ \ /    \|  \  \/  /
 |   |  \/       \    <  <_> )  | (  <_> )   |  \  |>    < 
 |___|  /______  /__|_ \____/|__|  \____/|___|  /__/__/\_ \
      \/       \/     \/                      \/         \/
-							made with C++, 🍵, 💖 and enjoyment
+							made with C++, coffee, love and enjoyment
 )" << std::endl;
 
 }
@@ -1049,7 +1065,6 @@ int __stdcall DllMain(
 		CustomAuthUrl = "http://" + GlobalConfig.hostAddress + "/"; //наёбка v2
 		CustomServerListUrl = "http://" + GlobalConfig.hostAddress + "/server_list"; //наёбка v2
 		CustomNewsUrl = "http://" + GlobalConfig.hostAddress + "/menu_news"; //наёбка v2
-		InitProxy();
 
 		try {
 			AddVectoredExceptionHandler(1, VectoredHandler);

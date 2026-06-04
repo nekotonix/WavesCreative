@@ -45,11 +45,11 @@ struct PatternConfig {
 
     std::string fGetFileData = "44 88 44 24 18 48 89 54 24 10 55 53 56 57 41 56";
     std::string fGetFileList = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 20 44 89 44 24 18 55";
-    std::string fMemoryDeallocate = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8D 4A FF BE 00 00 00 00 48 81 E1 00 00 00 FE 48 0F 4E CE 48 85 C9 74 36 48 8B C2 48 2B C1 48 81 C1 08 01 00 00 48 C1 E8 10 48 8D 04 40 48 C1 E0 05 48 03 C8 8B 41 04 48 2B C8 F6 41 0E 02 75 06 48 8B 71 28 EB 08 E8 ?? ?? ?? ?? 48 8B F0 65 48 8B 0C 25 58 00 00 00 BD 14 00 00 00 48 8B 39 80 3C 2F 00 75 05 E8 ?? ?? ?? ?? BB 90 24 00 00 B8 01 00 00 00 48 03 DF 86 43 30 84 C0 74 23 0F B6 43 30 84 C0 74 0F 0F 1F 44 00 00 F3 90 0F B6 43 30 84 C0 75 F6 B8 01 00 00 00 86 43 30 84 C0 75 DD 80 3C 2F 00 75 05 E8 ?? ?? ?? ?? 80 7B 32 00 74 6F B8 01 00 00 00 86 05 ?? ?? ?? ?? 84 C0 74 36 66 66 0F 1F 84 00 00 00 00 00 0F B6 05 ?? ?? ?? ?? 84 C0 74 12 0F 1F 44 00 00 F3 90 0F B6 05 ?? ?? ?? ?? 84 C0 75 F3 B8 01 00 00 00 86 05 ?? ?? ?? ?? 84 C0 75 D4 48 29";
+    std::string fMemoryDeallocate = "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8D 4A ? BE ? ? ? ? 48 81 E1 ? ? ? ? 48 0F 4E CE 48 85 C9 74 ? 48 8B C2 48 2B C1 48 81 C1 ? ? ? ? 48 C1 E8 ? ? ? ? ? 48 C1 E0 ? 48 03 C8 8B 41 ? 48 2B C8 F6 41 ? ? 75 ? 48 8B 71 ? EB ? E8 ? ? ? ? 48 8B F0 65 48 8B 0C 25 ? ? ? ? BD ? ? ? ? ? ? ? ? ? ? ? 75 ? E8 ? ? ? ? BB ? ? ? ? B8 ? ? ? ? 48 03 DF 86 43 ? 84 C0 74 ? 0F B6 43 ? 84 C0 74 ? 0F 1F 44 00 ? F3 90 0F B6 43 ? 84 C0 75 ? B8 ? ? ? ? 86 43 ? 84 C0 75 ? ? ? ? ? 75 ? E8 ? ? ? ? 80 7B ? ? 74 ? B8 ? ? ? ? 86 05 ? ? ? ? 84 C0 74 ? 66 66 0F 1F 84 00 ? ? ? ? 0F B6 05 ? ? ? ? 84 C0 74 ? 0F 1F 44 00 ? F3 90 0F B6 05 ? ? ? ? 84 C0 75 ? B8 ? ? ? ? 86 05 ? ? ? ? 84 C0 75 ? 48 29 35";
     std::string fMemoryDeallocateFeature = "4C 8D 49 ? B8";
     std::string fReadFile = "40 53 55 57 41 55 41 57 48 83 EC 50";
 
-    std::string fReadLua = "48 89 4C 24 08 55 53 56 41 55 41 57 48 8D AC 24 30 FE"; //THIS
+    std::string fReadLua = "48 89 4C 24 08 55 53 56 41 55 41 57 48 8D AC 24 30 FE";
 
     std::string fLuaAddCFunction = "40 53 57 41 57 48 83 EC 20 48 83";
     std::string fluaL_checklstring = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 49 8B F0 8B EA";
@@ -92,7 +92,7 @@ struct PatternConfig {
     std::string fSpawnEntity = "40 53 56 57 48 81 EC ? ? ? ? 81 79";
     std::string fHashDefName = "48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 8B F0 48 8B EA 48 8B F9 4D 85 C0";
     std::string fSearchDefByHash = "48 8B 05 ?? ?? ?? ?? 4C 8B D1 44 8B C2 49 C1 E8 10 41 81 E0 FF 0F 00 00 44 0F B7 CA 4E 8B 04 C0 8B 41 3C";
-    std::string vSomeQwordForSearch = "4C 89 2D ? ? ? ? 75";
+    std::string vSomeQwordForSearch = "48 8B 35 ? ? ? ? 89 7D";
     std::string vQwordForSpawn = "48 8B 35 ? ? ? ? 73";
     std::string fDespawnEntity = "48 8B C4 57 48 81 EC ? ? ? ? 48 89 58 ? 44 0F B6 CA";
 

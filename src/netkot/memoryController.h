@@ -65,7 +65,7 @@ namespace memoryCtrl {
 	
 	__int64* FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4);
 
-	char FakeDeallocator(__int64 a1, void* block, __int64 a3, __int64 a4);
+	char FakeDeallocator(__int64 a1, void* block);
 
 	__int64* FakeDeallocatorFeature(void* block);
 

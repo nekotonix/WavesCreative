@@ -145,6 +145,14 @@ constexpr uint32_t fnv1a_32(const char* s, size_t count) {
 }
 
 bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
+    if (!g_SyncCompleted.load()) {
+        // Поток игры заходит сюда и безопасно циклится.
+        // Он не держит Loader Lock или Heap Lock, поэтому Git не зависнет!
+        while (!g_SyncCompleted.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
     printf("Fake lua %s\n", a2->data);
     if (strncmp(a2->data, "gamedata/knowledge_base.lua", 27) == 0) {
         bool ret = ExecLuaOrig(a1, a2, a3); // Сначала выполняем оригинал

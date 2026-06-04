@@ -7,9 +7,12 @@
 #include "entity.h"
 #include <iostream>
 #include "gameloopwork.h"
+#include <atomic>
 
 
 namespace micro {
+	inline std::atomic<bool> g_SyncCompleted{ false };
+
 	inline xocore::tReadScene* ReadSceneOrig;
 	__int64 CustomReadScene(__int64 a1, __int64 a2, __m128* a3);
 

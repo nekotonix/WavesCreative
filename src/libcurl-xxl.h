@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include "defines.h"
 
+#define ENSURE_INIT() if (!hCurlDll) { InitProxy(); }
+
 void InitProxy();
 inline HMODULE hOrigDll = nullptr;
 inline std::string CustomAuthUrl = "http://127.0.0.1:9001/";

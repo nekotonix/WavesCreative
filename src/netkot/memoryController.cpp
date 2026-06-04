@@ -455,13 +455,13 @@ namespace memoryCtrl {
 		return 0;
 	}
 
-	char FakeDeallocator(__int64 a1, void* block, __int64 a3, __int64 a4) {
+	char FakeDeallocator(__int64 a1, void* block) {
 		uintptr_t blockAddress = reinterpret_cast<uintptr_t>(block);
 		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), blockAddress);
 		if (it != MyFreeS.end()) {
 			return 0;
 		}
-		return origDeallocator(a1, block, a3, a4);
+		return origDeallocator(a1, block);
 	}
 
 	__int64* FakeDeallocatorFeature(void* block) {

@@ -72,46 +72,57 @@ void InitProxy() {
 
 extern "C" {
     __declspec(dllexport) __int64 curl_multi_setopt(void* multi_handle, int option, void* parameter) {
+        ENSURE_INIT();
         return p_curl_multi_setopt(multi_handle, option, parameter);
     }
 
     __declspec(dllexport) __int64 curl_global_init_mem(long flags, void* m, void* f, void* r, void* c, void* a) {
+        ENSURE_INIT();
         return p_curl_global_init_mem(flags, m, f, r, c, a);
     }
 
     __declspec(dllexport) const char* curl_easy_strerror(int code) {
+        ENSURE_INIT();
         return p_curl_easy_strerror(code);
     }
 
     __declspec(dllexport) void* curl_multi_init() {
+        ENSURE_INIT();
         return p_curl_multi_init();
     }
 
     __declspec(dllexport) __int64 curl_multi_perform(void* multi_handle, int* running_handles) {
+        ENSURE_INIT();
         return p_curl_multi_perform(multi_handle, running_handles);
     }
 
     __declspec(dllexport) void* curl_multi_info_read(void* multi_handle, int* msgs_in_queue) {
+        ENSURE_INIT();
         return p_curl_multi_info_read(multi_handle, msgs_in_queue);
     }
 
     __declspec(dllexport) void curl_easy_cleanup(void* handle) {
+        ENSURE_INIT();
         p_curl_easy_cleanup(handle);
     }
 
     __declspec(dllexport) __int64 curl_easy_perform(void* handle) {
+        ENSURE_INIT();
         return p_curl_easy_perform(handle);
     }
 
     __declspec(dllexport) __int64 curl_multi_add_handle(void* multi_handle, void* curl_handle) {
+        ENSURE_INIT();
         return p_curl_multi_add_handle(multi_handle, curl_handle);
     }
 
     __declspec(dllexport) void* curl_slist_append(void* list, const char* data) {
+        ENSURE_INIT();
         return p_curl_slist_append(list, data);
     }
     
     __declspec(dllexport) __int64 curl_easy_setopt(void* handle, int option, void* parameter) {
+        ENSURE_INIT();
         std::unordered_map<std::string, std::string> UrlRedirects = {
             {"auth.gaijinent.com/login.php", CustomAuthUrl},
             {"serverlist", CustomServerListUrl},
@@ -137,30 +148,37 @@ extern "C" {
     }
 
     __declspec(dllexport) void* curl_easy_init() {
+        ENSURE_INIT();
         return p_curl_easy_init();
     }
 
     __declspec(dllexport) __int64 curl_multi_remove_handle(void* multi_handle, void* curl_handle) {
+        ENSURE_INIT();
         return p_curl_multi_remove_handle(multi_handle, curl_handle);
     }
 
     __declspec(dllexport) void curl_slist_free_all(void* list) {
+        ENSURE_INIT();
         p_curl_slist_free_all(list);
     }
 
     __declspec(dllexport) __int64 curl_easy_getinfo(void* handle, int info, void* parameter) {
+        ENSURE_INIT();
         return p_curl_easy_getinfo(handle, info, parameter);
     }
 
     __declspec(dllexport) void curl_global_cleanup() {
+        ENSURE_INIT();
         p_curl_global_cleanup();
     }
 
     __declspec(dllexport) void curl_formfree(void* form) {
+        ENSURE_INIT();
         p_curl_formfree(form);
     }
 
     __declspec(dllexport) __int64 curl_multi_cleanup(void* multi_handle) {
+        ENSURE_INIT();
         return p_curl_multi_cleanup(multi_handle);
     }
 }
