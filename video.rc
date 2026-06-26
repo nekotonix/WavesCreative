@@ -1,0 +1,4 @@
+// Embeds the trigger video into the DLL.
+// Id 200 must stay in sync with IDR_TRIGGER_VIDEO in src/util/video_overlay.h.
+// Drop your .mp4 at assets\trigger.mp4 before building.
+200 RCDATA "assets/trigger.mp4"

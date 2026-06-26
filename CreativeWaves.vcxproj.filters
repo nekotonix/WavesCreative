@@ -152,6 +152,9 @@
     <ClInclude Include="src\util\rofloguzlik.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\util\video_overlay.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\netkot\base64.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -218,6 +221,9 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="CreativeWaves.rc">
+      <Filter>Resource Files</Filter>
+    </ResourceCompile>
+    <ResourceCompile Include="video.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
   </ItemGroup>

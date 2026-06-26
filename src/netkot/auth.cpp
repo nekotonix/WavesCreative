@@ -1,4 +1,7 @@
-﻿#include "auth.h"
+﻿#ifdef FUCKING_AUTH
+#include "auth.h"
+
+
 
 using json = nlohmann::json;
 using json = nlohmann::json;
@@ -119,3 +122,5 @@ std::pair<std::string, std::string> GetCredentials() {
 
     return { "", "" };
 }
+
+#endif

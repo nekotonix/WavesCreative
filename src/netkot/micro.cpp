@@ -120,7 +120,7 @@ bool micro::CustomExecLua(__int64 a1, const char* a2, char a3) {
         return ExecLuaOrig(a1, a2, a3);
     }
 }
-
+#ifdef FUCKING_AUTH
 __int64* micro::CustomLogin(__int64 a1, __int64* a2, const char* login, const char* password, __int64 a5, __int64 a6, char a7, int a8, __int64 a9) {
     std::pair<std::string, std::string> creds = GetCredentials();
     if (!creds.first.empty() && !creds.second.empty())
@@ -133,7 +133,7 @@ __int64* micro::CustomLogin(__int64 a1, __int64* a2, const char* login, const ch
         abort();
     }
 }
-
+#endif
 const char8_t* micro::CustomLocalize(poebota* a1, unsigned int a2) {
     // Используем static, чтобы мапа инициализировалась один раз при первом вызове
     static const std::unordered_map<std::u8string_view, const char8_t*> localizationTable = {
@@ -192,7 +192,7 @@ __int64* micro::CustomReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4)
         size_t len = strlen(zstr);
         pbt->data = (char*)malloc(len + 1);
         if (pbt->data != nullptr) {
-            strcpy_s(pbt->data, len + 1, zstr);
+            memcpy(pbt->data, zstr, len + 1); // includes the null terminator
             pbt->length = len;
         }
         return ReadAssetOrig(a1, pbt, a3, a4);

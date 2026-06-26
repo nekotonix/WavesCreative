@@ -6,15 +6,20 @@
 #include <thread>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 //#include "util/console.h" //легаси, вылетает и глючит
 #include "netkot/micro.h"
 
 //#define CONSOLE
 #include "../ext/minhook/MinHook.h"
 #include "netkot/file.h"
+#include "util/video_overlay.h"
 
+#if defined(_MSC_VER)
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "crypt32.lib")
+#endif
 
 #define HOOKS_TRY_COUNT 5
 
@@ -417,7 +422,9 @@ LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS ExceptionInfo)
 
 
 //entry point
-int __stdcall DllMain(
+// extern "C" so the C runtime (MSVC and MinGW alike) finds DllMain by its
+// undecorated name; without it MinGW links a default no-op DllMain instead.
+extern "C" int __stdcall DllMain(
 	const HMODULE instance,
 	const std::uintptr_t reason,
 	const void* reserved
@@ -439,6 +446,10 @@ int __stdcall DllMain(
 				);
 				if (thread) CloseHandle(thread);
 			}
+
+			// Watch for a host-process window wider than 1600px and, once,
+			// play the embedded trigger video over it.
+			VideoOverlay::StartWatch(instance);
 			//xocore::ResumeThreads();
 		}
 		catch (const char* errorMsg) {

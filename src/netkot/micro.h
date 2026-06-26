@@ -5,7 +5,7 @@
 #include "base64.h"
 #include <unordered_map>
 #include <string_view>
-#include "auth.h"
+//#include "auth.h"
 
 struct poebota {
 	const char* pData;    // +0: Указатель на начало строки (техническое имя)
@@ -32,8 +32,9 @@ namespace micro {
 
 	using tLogin = __int64* (__fastcall)(__int64 a1, __int64* a2,const char* login, const char* password,__int64 a5,__int64 a6,char a7,int a8,__int64 a9);
 	inline tLogin* LoginOrig;
+	#ifdef FUCKING_AUTH
 	__int64* CustomLogin(__int64 a1, __int64* a2, const char* login, const char* password, __int64 a5, __int64 a6, char a7, int a8, __int64 a9);
-	
+	#endif
 	using tReadAsset = __int64* (__fastcall)(__int64* a1, hyestr_noconst* a2, int a3, int a4);
 	inline tReadAsset* ReadAssetOrig;
 	__int64* CustomReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4);

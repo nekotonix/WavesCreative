@@ -263,6 +263,7 @@
     <ClInclude Include="src\netkot\UI\builder.h" />
     <ClInclude Include="src\util\pch.h" />
     <ClInclude Include="src\util\rofloguzlik.h" />
+    <ClInclude Include="src\util\video_overlay.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="cpp.hint" />
@@ -274,6 +275,7 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="CreativeWaves.rc" />
+    <ResourceCompile Include="video.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
