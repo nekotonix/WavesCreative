@@ -4,6 +4,11 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 VisualStudioVersion = 17.14.36811.4 d17.14
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CreativeWaves", "CreativeWaves.vcxproj", "{963BD2FE-E519-42BB-BEA9-6DA84AD99149}"
+	ProjectSection(ProjectDependencies) = postProject
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33} = {7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "WavesUpdater", "WavesUpdater\WavesUpdater.vcxproj", "{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -27,6 +32,18 @@ Global
 		{963BD2FE-E519-42BB-BEA9-6DA84AD99149}.Release|x64.Build.0 = Release|x64
 		{963BD2FE-E519-42BB-BEA9-6DA84AD99149}.Release|x86.ActiveCfg = Release|Win32
 		{963BD2FE-E519-42BB-BEA9-6DA84AD99149}.Release|x86.Build.0 = Release|Win32
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.BinaryTesting|x64.ActiveCfg = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.BinaryTesting|x64.Build.0 = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.BinaryTesting|x86.ActiveCfg = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.BinaryTesting|x86.Build.0 = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Debug|x64.ActiveCfg = Debug|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Debug|x64.Build.0 = Debug|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Debug|x86.ActiveCfg = Debug|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Debug|x86.Build.0 = Debug|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Release|x64.ActiveCfg = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Release|x64.Build.0 = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Release|x86.ActiveCfg = Release|x64
+		{7F2C9A41-3B6E-4D2A-9E14-5C0A1F8B7D33}.Release|x86.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

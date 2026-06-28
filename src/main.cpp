@@ -12,6 +12,7 @@
 //#define CONSOLE
 #include "../ext/minhook/MinHook.h"
 #include "netkot/file.h"
+#include "netkot/updater.h"
 
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -396,6 +397,13 @@ void Escape(const HMODULE instance) {
 
 namespace fs = std::filesystem;
 void UtilityMainThread(const HMODULE instance) noexcept {
+	// Докачка игровых файлов до инициализации игры. Если что-то обновилось —
+	// перезапустит процесс с теми же аргументами и не вернётся отсюда.
+	try {
+		updater::CheckAndApplyUpdates("http://109.172.46.203:9001");
+	}
+	catch (...) {}
+
 	NetcoreSetup();
 }
 
