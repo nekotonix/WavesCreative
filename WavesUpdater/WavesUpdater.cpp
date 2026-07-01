@@ -1,25 +1,15 @@
 // WavesUpdater.exe
-// Отдельный процесс-апдейтер игровых файлов. Запускается из DLL, когда нужно
-// заменить файлы, которые игра держит открытыми (.pk2/.pak и т.п.).
-//
-// Без консоли (/SUBSYSTEM:WINDOWS), полностью на wide-WinAPI — пути с не-ASCII
-// символами (русские буквы и т.п.) обрабатываются корректно.
-//
-// Аргумент: путь к job-файлу (UTF-16LE), который пишет DLL.
+// Отдельный процесс: применяет обновление игровых файлов, которые игра держит
+// открытыми (.pk2/.pak и т.п.). Без консоли (/SUBSYSTEM:WINDOWS), на wide-WinAPI —
+// корректно работает с не-ASCII путями. Аргумент: путь к job-файлу (UTF-16LE).
 //
 // Формат job-файла (строки разделены '\n'):
-//   pid                 — PID процесса игры, ждём его выхода
-//   nextTries           — значение счётчика WAVES_UPD_TRIES для перезапускаемой игры
-//   exeDir              — рабочая папка для перезапуска
-//   originalCommandLine — командная строка для перезапуска игры
-//   stagingDir          — временная папка, удаляется в конце
-//   count               — число файлов на копирование
-//   src1 / dst1 / ...   — пары (откуда копировать / куда), по строке на путь
-//   delCount            — число файлов на удаление
-//   del1 / del2 / ...   — абсолютные пути файлов на удаление
+//   pid / nextTries / exeDir / cmdLine / stagingDir / count
+//   src1 / dst1 / ...              — пары копирования
+//   delCount / del1 / ...          — пути на удаление
 //
-// Логика: ждём выхода игры (или убиваем по таймауту) -> копируем файлы ->
-// удаляем помеченные файлы -> перезапускаем игру -> чистим staging.
+// Логика: ждём выхода игры (или убиваем по таймауту) -> копируем -> удаляем ->
+// перезапускаем игру -> чистим staging. Работает тихо, без окон.
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -44,10 +34,9 @@ static std::vector<std::wstring> ReadJobLines(const std::wstring& jobPath) {
         ReadFile(h, bytes.data(), (DWORD)bytes.size(), &read, nullptr);
     CloseHandle(h);
 
-    // Пропускаем UTF-16LE BOM, если он есть.
     size_t offset = 0;
     if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-        offset = 2;
+        offset = 2; // UTF-16LE BOM
 
     const wchar_t* wdata = reinterpret_cast<const wchar_t*>(bytes.data() + offset);
     size_t wcount = (bytes.size() - offset) / sizeof(wchar_t);
@@ -56,7 +45,7 @@ static std::vector<std::wstring> ReadJobLines(const std::wstring& jobPath) {
     for (size_t i = 0; i < wcount; ++i) {
         wchar_t c = wdata[i];
         if (c == L'\n') { lines.push_back(cur); cur.clear(); }
-        else if (c == L'\r') { /* пропускаем */ }
+        else if (c == L'\r') { /* skip */ }
         else cur.push_back(c);
     }
     if (!cur.empty()) lines.push_back(cur);
@@ -67,10 +56,8 @@ static void WaitForProcessExit(DWORD pid) {
     HANDLE hProc = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (hProc == nullptr) return; // уже вышел
 
-    // Ждём штатного выхода до 15 секунд.
     DWORD wait = WaitForSingleObject(hProc, 15000);
     if (wait == WAIT_TIMEOUT) {
-        // Не вышла сама — принудительно завершаем.
         CloseHandle(hProc);
         HANDLE hKill = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (hKill) {
@@ -83,24 +70,20 @@ static void WaitForProcessExit(DWORD pid) {
     CloseHandle(hProc);
 }
 
-static bool CopyWithRetry(const std::wstring& src, const std::wstring& dst) {
-    // Создаём папку назначения при необходимости.
+static void CopyWithRetry(const std::wstring& src, const std::wstring& dst) {
     std::error_code ec;
     fs::path dstPath(dst);
     if (dstPath.has_parent_path())
         fs::create_directories(dstPath.parent_path(), ec);
 
-    // Несколько попыток — на случай, если хэндл оригинала ещё не освободился.
     for (int attempt = 0; attempt < 10; ++attempt) {
         if (CopyFileW(src.c_str(), dst.c_str(), FALSE))
-            return true;
+            return;
         Sleep(500);
     }
-    return false;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
-    // Аргумент — путь к job-файлу. Снимаем кавычки, если есть.
     std::wstring jobPath = lpCmdLine ? lpCmdLine : L"";
     if (!jobPath.empty() && jobPath.front() == L'"') jobPath.erase(0, 1);
     if (!jobPath.empty() && jobPath.back() == L'"') jobPath.pop_back();
@@ -124,7 +107,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
         files.push_back({ lines[srcIdx], lines[dstIdx] });
     }
 
-    // Список файлов на удаление идёт после пар копирования.
     std::vector<std::wstring> deletions;
     {
         size_t delCountIdx = 6 + count * 2;
@@ -140,14 +122,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     // 1) Дожидаемся выхода игры (иначе файлы залочены).
     WaitForProcessExit(pid);
-    Sleep(500); // небольшая пауза, чтобы ОС освободила хэндлы
+    Sleep(500);
 
     // 2) Копируем файлы поверх оригиналов.
-    bool allOk = true;
-    for (const auto& f : files) {
-        if (!CopyWithRetry(f.first, f.second))
-            allOk = false;
-    }
+    for (const auto& f : files)
+        CopyWithRetry(f.first, f.second);
 
     // 3) Удаляем помеченные файлы (с ретраями на случай блокировки).
     for (const auto& d : deletions) {
@@ -156,13 +135,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
                 break;
             Sleep(500);
         }
-    }
-
-    if (!allOk) {
-        MessageBoxW(NULL,
-            L"Some game files could not be updated (locked or no write access).\n"
-            L"Try running the game from a folder with write permissions.",
-            L"Waves::Update", MB_OK | MB_ICONWARNING);
     }
 
     // 4) Перезапускаем игру с теми же аргументами. Счётчик попыток — в env.

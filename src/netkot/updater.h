@@ -1,25 +1,16 @@
 // updater.h
-// Докачка/обновление игровых файлов до инициализации игры.
+// Докачка/обновление/удаление игровых файлов до инициализации игры.
 //
-// Поток:
-//   1) DLL рано (до инициализации игры) спрашивает у сервера манифест:
-//        POST /launcher/manifest -> {"data/newfile.pk2":"md5hash", ...}
-//      Ключ — путь относительно корня игры (папка с Crossout.exe).
-//   2) Считаем md5 реальных файлов, собираем те, что не совпали/отсутствуют.
-//   3) Если есть что обновлять — качаем во временную папку .waves_update/,
-//      сверяем md5.
-//   4) Игровые .pk2/.pak держатся открытыми всю сессию, поэтому заменять их «вживую»
-//      нельзя (файл залочен). Пишем job-файл (UTF-16) и запускаем ОТДЕЛЬНЫЙ процесс
-//      WavesUpdater.exe (без консоли, /SUBSYSTEM:WINDOWS), затем гасим игру. Апдейтер
-//      дожидается выхода игры, копирует скачанные файлы поверх оригиналов и
-//      перезапускает игру с теми же аргументами.
-//   5) На новом запуске манифест уже совпадёт => апдейта не будет (идемпотентно).
-//      Счётчик в env защищает от бесконечной петли.
+//   1) POST /launcher/manifest -> {"data/newfile.pk2":"md5", ...} — что должно быть.
+//   2) POST /launcher/deletions -> ["data/x.txt", ...] — что удалить.
+//   3) Сверяем md5 локальных файлов, качаем отличающиеся во временную .waves_update/.
+//   4) .pk2/.pak залочены игрой — замену/удаление делает отдельный WavesUpdater.exe
+//      уже после выхода игры, затем перезапускает её с теми же аргументами.
+//   5) Идемпотентно: на новом запуске всё совпало => действий нет. Счётчик в env
+//      защищает от петли.
 //
-// Все пути — wide (std::wstring), чтобы корректно работать с путями с не-ASCII
-// символами (напр. русские буквы в пути установки игры).
-//
-// Header-only (inline), чтобы не трогать .vcxproj DLL.
+// Все пути — wide (Unicode), корректно работает с не-ASCII путями установки.
+// Header-only (inline), без правок .vcxproj DLL.
 #pragma once
 
 #include <Windows.h>
@@ -64,7 +55,7 @@ namespace updater {
         catch (...) { return L""; }
     }
 
-    // Папка, где лежит сама DLL (рядом с ней распаковывается WavesUpdater.exe).
+    // Папка, где лежит сама DLL (рядом с ней распаковывается вспомогательный exe).
     inline std::wstring SelfDllDir() {
         HMODULE hSelf = nullptr;
         if (GetModuleHandleExW(
@@ -145,8 +136,7 @@ namespace updater {
         return fwrite(ptr, size, nmemb, (FILE*)stream);
     }
 
-    // Скачивает один файл POST-ом (path=relUtf8) в outPath (wide). Без короткого
-    // таймаута — файлы могут быть большими.
+    // Скачивает один файл POST-ом (path=relUtf8) в outPath (wide).
     inline bool DownloadFile(const std::string& fileUrl, const std::string& relUtf8, const std::wstring& outPath) {
         try {
             fs::path p(outPath);
@@ -172,7 +162,6 @@ namespace updater {
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, "Waves-Updater/1.0");
 
         CURLcode res = curl_easy_perform(curl);
         long code = 0;
@@ -188,9 +177,8 @@ namespace updater {
         return true;
     }
 
-    // Распаковывает встроенный WavesUpdater.exe на диск. Пишет рядом с DLL,
-    // при неудаче — в %TEMP%. Если файл уже есть и совпадает по размеру — не
-    // перезаписывает. Возвращает путь к exe или "" при неудаче.
+    // Распаковывает встроенный вспомогательный exe на диск. Пишет рядом с DLL,
+    // при неудаче — в %TEMP%. Не перезаписывает, если размер совпал.
     inline std::wstring ExtractEmbeddedUpdater() {
         auto tryWrite = [](const std::wstring& dir) -> std::wstring {
             if (dir.empty()) return L"";
@@ -198,7 +186,7 @@ namespace updater {
 
             std::error_code ec;
             if (fs::exists(dest) && fs::file_size(dest, ec) == wavesupdater_exe_size && !ec)
-                return dest; // уже распакован, версия совпадает по размеру
+                return dest;
 
             FILE* fp = nullptr;
             _wfopen_s(&fp, dest.c_str(), L"wb");
@@ -228,15 +216,14 @@ namespace updater {
         return 0;
     }
 
-    // Пишет UTF-16 job-файл и запускает WavesUpdater.exe (без окна, detached).
-    // staged — пары {staged-файл (wide), оригинал (wide)}.
-    // toDelete — абсолютные пути (wide) файлов на удаление у клиента.
-    // Не возвращается при успехе.
+    // Пишет UTF-16 job-файл и запускает вспомогательный exe (без окна, detached),
+    // затем гасит игру. staged — пары {staged (wide), оригинал (wide)}.
+    // toDelete — абсолютные пути (wide) на удаление. Не возвращается при успехе.
     inline void LaunchUpdaterAndExit(const std::wstring& stagingDir,
         const std::vector<std::pair<std::wstring, std::wstring>>& staged,
         const std::vector<std::wstring>& toDelete) {
 
-        std::wstring origCmdLine = GetCommandLineW();  // та же командная строка процесса
+        std::wstring origCmdLine = GetCommandLineW();
         wchar_t exePathW[MAX_PATH] = { 0 };
         GetModuleFileNameW(NULL, exePathW, MAX_PATH);
         std::wstring exeDir;
@@ -244,20 +231,16 @@ namespace updater {
         catch (...) {}
 
         std::wstring updaterExe = ExtractEmbeddedUpdater();
-        if (updaterExe.empty()) {
-            MessageBoxW(NULL,
-                L"Could not unpack the updater.\nUpdate skipped, launching as-is.",
-                L"Waves::Update", MB_OK | MB_ICONWARNING);
+        if (updaterExe.empty())
             return; // не ломаем игру — просто без обновления
-        }
 
         std::wstring jobPath = (fs::path(stagingDir) / L"job.txt").wstring();
 
         // Формат job-файла (UTF-16LE, разделитель строк '\n'):
-        //   pid / nextTries / exeDir / originalCommandLine / stagingDir / count
-        //   src1 / dst1 / src2 / dst2 / ...
+        //   pid / nextTries / exeDir / cmdLine / stagingDir / count
+        //   src1 / dst1 / ...
         //   delCount
-        //   del1 / del2 / ...
+        //   del1 / ...
         std::wstring job;
         job += std::to_wstring(GetCurrentProcessId());            job += L'\n';
         job += std::to_wstring(RelaunchTries() + 1);              job += L'\n';
@@ -275,16 +258,13 @@ namespace updater {
         }
 
         std::ofstream out(jobPath, std::ios::binary);
-        if (!out.is_open()) {
-            MessageBoxW(NULL, L"Failed to write update job file.", L"Waves::Update", MB_OK | MB_ICONERROR);
+        if (!out.is_open())
             return;
-        }
         const unsigned char bom[2] = { 0xFF, 0xFE }; // UTF-16LE BOM
         out.write(reinterpret_cast<const char*>(bom), 2);
         out.write(reinterpret_cast<const char*>(job.data()), (std::streamsize)(job.size() * sizeof(wchar_t)));
         out.close();
 
-        // Запуск апдейтера: WavesUpdater.exe "<jobPath>"
         std::wstring cmd = L"\"" + updaterExe + L"\" \"" + jobPath + L"\"";
         std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
         cmdBuf.push_back(L'\0');
@@ -305,11 +285,7 @@ namespace updater {
         if (ok) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-            ExitProcess(0); // освобождаем хэндлы файлов -> апдейтер сможет их перезаписать
-        }
-        else {
-            MessageBoxW(NULL, L"Failed to start WavesUpdater.exe.\nPlease restart game manually.",
-                L"Waves::Update", MB_OK | MB_ICONERROR);
+            ExitProcess(0); // освобождаем хэндлы -> вспомогательный процесс перезапишет файлы
         }
     }
 
@@ -332,7 +308,7 @@ namespace updater {
             if (manifest.is_object()) {
                 for (auto it = manifest.begin(); it != manifest.end(); ++it) {
                     if (!it.value().is_string()) continue;
-                    std::string rel = it.key();                    // UTF-8, относительный путь
+                    std::string rel = it.key();
                     std::string expected = ToLower(it.value().get<std::string>());
                     std::wstring local = (fs::path(root) / Utf8ToWide(rel)).wstring();
                     if (ToLower(Md5OfFile(local)) != expected)
@@ -342,7 +318,7 @@ namespace updater {
         }
         catch (...) {}
 
-        // --- Файлы на удаление (берём только реально существующие у клиента) ---
+        // --- Файлы на удаление (только реально существующие внутри папки игры) ---
         std::vector<std::wstring> toDelete;
         try {
             json dels = json::parse(curlik::postRequest(deletionsUrl, ""));
@@ -351,10 +327,9 @@ namespace updater {
                 for (const auto& v : dels) {
                     if (!v.is_string()) continue;
                     fs::path local = (fs::path(root) / Utf8ToWide(v.get<std::string>())).lexically_normal();
-                    // Защита: удаляем только то, что реально лежит ВНУТРИ папки игры.
                     std::wstring rel = local.lexically_relative(rootNorm).wstring();
-                    if (rel.empty() || rel == L".." || rel.rfind(L"..\\", 0) == 0 || rel.rfind(L"../", 0) == 0)
-                        continue;
+                    bool outside = (rel.empty() || rel == L".." || rel.rfind(L"..\\", 0) == 0 || rel.rfind(L"../", 0) == 0);
+                    if (outside) continue;
                     if (fs::exists(local))
                         toDelete.push_back(local.wstring());
                 }
@@ -365,13 +340,9 @@ namespace updater {
         if (outdated.empty() && toDelete.empty())
             return;
 
-        if (RelaunchTries() >= kMaxTries) {
-            // Что-то не сходится после нескольких перезапусков — не зацикливаемся.
-            MessageBoxW(NULL,
-                L"Game files could not be updated after several attempts.\nLaunching as-is.",
-                L"Waves::Update", MB_OK | MB_ICONWARNING);
+        // Защита от петли перезапусков.
+        if (RelaunchTries() >= kMaxTries)
             return;
-        }
 
         std::wstring stagingDir = (fs::path(root) / kStagingDirName).wstring();
         std::error_code ec;
@@ -382,7 +353,6 @@ namespace updater {
 
         for (const auto& item : outdated) {
             std::wstring stagedAbs = (fs::path(stagingDir) / Utf8ToWide(item.rel)).wstring();
-
             if (!DownloadFile(fileUrl, item.rel, stagedAbs))
                 continue;
             if (ToLower(Md5OfFile(stagedAbs)) != item.expected)
@@ -390,7 +360,6 @@ namespace updater {
             staged.push_back({ stagedAbs, item.local });
         }
 
-        // Нечего применять (все закачки упали и удалять нечего) — выходим.
         if (staged.empty() && toDelete.empty()) {
             fs::remove_all(stagingDir, ec);
             return;
