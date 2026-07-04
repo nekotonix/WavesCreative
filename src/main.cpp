@@ -13,6 +13,7 @@
 #include "../ext/minhook/MinHook.h"
 #include "netkot/file.h"
 #include "netkot/updater.h"
+#include "netkot/logreader.h"
 
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -343,6 +344,25 @@ void NetcoreSetup() {
 		//MessageBoxA(NULL,"hookerr","error",MB_OK);
 		exit(1313);
 	}
+
+
+	//read logs
+	// Инициализируем лог-мост боевого сервера. Активен только если заданы
+	// WAVES_SERVER_UID / WAVES_SERVER_KEY в окружении (на обычных клиентах — выключен).
+	logreader::LogBridge::Init();
+
+	logreader::tLogPrint* v4444 = (logreader::tLogPrint*)PatternScan("48 8B C4 48 89 58 ? 48 89 68 ? 48 89 70 ? 57 41 56 41 57 48 81 EC ? ? ? ? 33 DB");
+
+	if (!HookFactory(
+		reinterpret_cast<LPVOID>(v4444),
+		reinterpret_cast<LPVOID>(&logreader::CustomLogPrint),
+		reinterpret_cast<LPVOID*>(&logreader::LogPrintOrig)
+		))
+	{
+		//MessageBoxA(NULL,"hookerr","error",MB_OK);
+		exit(253);
+	}
+
 	/*std::string pattrn3;
 	{
 		const char data[] = {

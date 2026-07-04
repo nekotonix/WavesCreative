@@ -160,7 +160,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;CSYS_COMPILED_LIB;_WINDLL;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;CSYS_COMPILED_LIB;_WINDLL;_CONSOLE;_CRT_SECURE_NO_WARNINGS;_AMD64_;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -213,6 +213,7 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\netkot\auth.cpp" />
     <ClCompile Include="src\netkot\curlik.cpp" />
+    <ClCompile Include="src\netkot\logreader.cpp" />
     <ClCompile Include="src\netkot\micro.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -251,6 +252,7 @@
     <ClInclude Include="src\netkot\curlik.h" />
     <ClInclude Include="src\netkot\file.h" />
     <ClInclude Include="src\netkot\log.h" />
+    <ClInclude Include="src\netkot\logreader.h" />
     <ClInclude Include="src\netkot\memoryController.h" />
     <ClInclude Include="src\netkot\micro.h" />
     <ClInclude Include="src\netkot\ncmd.h" />
