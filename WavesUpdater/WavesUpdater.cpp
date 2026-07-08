@@ -16,8 +16,34 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <fstream>
 
 namespace fs = std::filesystem;
+
+// Диагностический лог рядом с игрой (exeDir). Пишем ASCII, чтобы не зависеть
+// от кодировки исходника. Видно, что реально скопировано/удалено.
+static void LogLine(const std::wstring& exeDir, const std::string& msg) {
+    try {
+        if (exeDir.empty()) return;
+        std::wstring logPath = (fs::path(exeDir) / L"waves_update.log").wstring();
+        std::ofstream out(logPath, std::ios::app | std::ios::binary);
+        if (!out.is_open()) return;
+        SYSTEMTIME st; GetLocalTime(&st);
+        char ts[40];
+        _snprintf_s(ts, sizeof(ts), _TRUNCATE, "[%02d:%02d:%02d] (updater) ", st.wHour, st.wMinute, st.wSecond);
+        out << ts << msg << "\r\n";
+    }
+    catch (...) {}
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string s((size_t)(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
 
 static std::vector<std::wstring> ReadJobLines(const std::wstring& jobPath) {
     std::vector<std::wstring> lines;
@@ -120,6 +146,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
         }
     }
 
+    LogLine(exeDir, "started: copy=" + std::to_string(files.size())
+        + " delete=" + std::to_string(deletions.size()) + " pid=" + std::to_string((unsigned)pid));
+
     // 1) Дожидаемся выхода игры (иначе файлы залочены).
     WaitForProcessExit(pid);
     Sleep(500);
@@ -130,11 +159,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     // 3) Удаляем помеченные файлы (с ретраями на случай блокировки).
     for (const auto& d : deletions) {
+        bool done = false;
+        DWORD lastErr = 0;
         for (int attempt = 0; attempt < 10; ++attempt) {
-            if (DeleteFileW(d.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
-                break;
+            if (DeleteFileW(d.c_str())) { done = true; break; }
+            lastErr = GetLastError();
+            if (lastErr == ERROR_FILE_NOT_FOUND) { done = true; break; }
             Sleep(500);
         }
+        LogLine(exeDir, (done ? "deleted ok: " : "delete FAILED(err=" + std::to_string(lastErr) + "): ")
+            + WideToUtf8(d));
     }
 
     // 4) Перезапускаем игру с теми же аргументами. Счётчик попыток — в env.

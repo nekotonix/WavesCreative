@@ -416,7 +416,58 @@ void Escape(const HMODULE instance) {
 }
 
 namespace fs = std::filesystem;
+
+// «Придержка» главного цикла игры на время апдейта. Хук ставится на функцию
+// внутри главного цикла и заморозит её (главный поток крутится в детуре, пока
+// идёт загрузка). Ставим ТОЛЬКО когда апдейт реально нужен и снимаем сразу
+// после — в кадре хук иначе стоил бы лишних тактов.
+namespace holdloop {
+	// Сигнатура функции главного цикла (дана вручную). Аргументы форвардим как
+	// есть: на x64 первые 4 идут в rcx/rdx/r8/r9, для такого тика этого хватает.
+	using tTick = void* (*)(void*, void*, void*, void*);
+	static tTick TickOrig = nullptr;
+	static std::atomic<bool> g_hold{ false };
+	static void* g_target = nullptr;
+	static bool  g_created = false;
+
+	static void* TickDetour(void* a, void* b, void* c, void* d) {
+		// Пока идёт апдейт — не пускаем игру дальше по кадру.
+		while (g_hold.load(std::memory_order_acquire))
+			Sleep(16);
+		return TickOrig(a, b, c, d);
+	}
+
+	// Заморозить главный цикл. Идемпотентно.
+	void Hold() {
+		g_hold.store(true, std::memory_order_release);
+		if (!g_created) {
+			g_target = PatternScan("48 89 5C 24 ? 48 89 6C 24 ? 57 48 83 EC ? 48 8B 3D");
+			if (!g_target) return; // не нашли — молча не держим
+			if (MH_CreateHook(g_target, reinterpret_cast<LPVOID>(&TickDetour),
+				reinterpret_cast<LPVOID*>(&TickOrig)) != MH_OK) {
+				g_target = nullptr;
+				return;
+			}
+			g_created = true;
+		}
+		MH_EnableHook(g_target);
+	}
+
+	// Отпустить игру и снять патч кадра (MH_DisableHook возвращает оригинальный
+	// пролог, так что per-frame оверхед пропадает полностью).
+	void Release() {
+		g_hold.store(false, std::memory_order_release);
+		if (g_created && g_target)
+			MH_DisableHook(g_target);
+	}
+}
+
 void UtilityMainThread(const HMODULE instance) noexcept {
+	// Регистрируем «придержку» игры для апдейтера (вызовется только если есть
+	// что качать/удалять).
+	updater::HoldGameLoopCb = &holdloop::Hold;
+	updater::ReleaseGameLoopCb = &holdloop::Release;
+
 	// Докачка игровых файлов до инициализации игры. Если что-то обновилось —
 	// перезапустит процесс с теми же аргументами и не вернётся отсюда.
 	try {

@@ -1,4 +1,4 @@
-// updater.h
+﻿// updater.h
 // Докачка/обновление/удаление игровых файлов до инициализации игры.
 //
 //   1) POST /launcher/manifest -> {"data/newfile.pk2":"md5", ...} — что должно быть.
@@ -27,6 +27,7 @@
 #include "../../include/json.hpp"
 #include "curlik.h"
 #include "wavesupdater_exe.h" // встроенный WavesUpdater.exe (байтовый массив)
+#include "progress.h"         // плашка "Загружаем обновление" с процентами
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -38,6 +39,17 @@ namespace updater {
     constexpr const wchar_t* kUpdaterExeName = L"WavesUpdater.exe";
     constexpr const char* kEnvTries = "WAVES_UPD_TRIES";
     constexpr int kMaxTries = 3;
+
+    // «Придержка» главного цикла игры на время апдейта. Реализацию (хук кадра
+    // через MinHook + PatternScan) ставит main.cpp — здесь только указатели.
+    // Пусты по умолчанию: если main.cpp их не задал, просто не держим.
+    // Hold() вызывается ТОЛЬКО когда реально есть работа, Release() — если
+    // применить апдейт не удалось (в норме мы уходим в ExitProcess и не снимаем).
+    inline void (*HoldGameLoopCb)()    = nullptr;
+    inline void (*ReleaseGameLoopCb)() = nullptr;
+
+    inline void HoldGameLoop()    { if (HoldGameLoopCb)    HoldGameLoopCb(); }
+    inline void ReleaseGameLoop() { if (ReleaseGameLoopCb) ReleaseGameLoopCb(); }
 
     inline std::wstring Utf8ToWide(const std::string& s) {
         if (s.empty()) return L"";
@@ -136,8 +148,46 @@ namespace updater {
         return fwrite(ptr, size, nmemb, (FILE*)stream);
     }
 
+    // Диагностический лог рядом с игрой: видно, что именно апдейтер скачал/удалил.
+    // Полезно, когда "не удаляется" — сразу ясно, дошло ли до фазы удаления.
+    inline void LogLine(const std::string& msg) {
+        try {
+            std::wstring root = []() {
+                wchar_t p[MAX_PATH] = { 0 };
+                GetModuleFileNameW(NULL, p, MAX_PATH);
+                try { return fs::path(p).parent_path().wstring(); } catch (...) { return std::wstring(); }
+            }();
+            if (root.empty()) return;
+            std::wstring logPath = (fs::path(root) / L"waves_update.log").wstring();
+            std::ofstream out(logPath, std::ios::app | std::ios::binary);
+            if (!out.is_open()) return;
+            SYSTEMTIME st; GetLocalTime(&st);
+            char ts[32];
+            _snprintf_s(ts, sizeof(ts), _TRUNCATE, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+            out << ts << msg << "\r\n";
+        }
+        catch (...) {}
+    }
+
+    // Контекст прогресса загрузки одного файла: какой по счёту и сколько всего.
+    // По нему curl-колбэк считает общий процент для плашки.
+    struct DlProgressCtx { int fileIndex; int fileCount; };
+
+    inline int XferInfoCb(void* p, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+        auto* ctx = static_cast<DlProgressCtx*>(p);
+        if (!ctx || ctx->fileCount <= 0) return 0;
+        double frac = (dltotal > 0) ? (double)dlnow / (double)dltotal : 0.0;
+        double overall = ((double)ctx->fileIndex + frac) / (double)ctx->fileCount;
+        // Загрузка занимает диапазон 5..90%, дальше идёт применение/перезапуск.
+        int pct = 5 + (int)(overall * 85.0);
+        progress::SetPercent(pct);
+        return 0;
+    }
+
     // Скачивает один файл POST-ом (path=relUtf8) в outPath (wide).
-    inline bool DownloadFile(const std::string& fileUrl, const std::string& relUtf8, const std::wstring& outPath) {
+    // progCtx != nullptr — включает пофайловый прогресс в плашке.
+    inline bool DownloadFile(const std::string& fileUrl, const std::string& relUtf8, const std::wstring& outPath,
+        DlProgressCtx* progCtx = nullptr) {
         try {
             fs::path p(outPath);
             if (p.has_parent_path()) fs::create_directories(p.parent_path());
@@ -162,6 +212,12 @@ namespace updater {
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+        if (progCtx) {
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, XferInfoCb);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, progCtx);
+        }
 
         CURLcode res = curl_easy_perform(curl);
         long code = 0;
@@ -340,9 +396,23 @@ namespace updater {
         if (outdated.empty() && toDelete.empty())
             return;
 
+        LogLine("update needed: download=" + std::to_string(outdated.size())
+            + " delete=" + std::to_string(toDelete.size()));
+
         // Защита от петли перезапусков.
-        if (RelaunchTries() >= kMaxTries)
+        if (RelaunchTries() >= kMaxTries) {
+            LogLine("aborted: relaunch limit reached (WAVES_UPD_TRIES>=" + std::to_string(kMaxTries) + ")");
             return;
+        }
+
+        // С этого момента есть реальная работа — показываем плашку и придерживаем
+        // главный цикл игры, чтобы она не грузилась вхолостую под оверлеем и не
+        // трогала файлы, которые мы вот-вот заменим/удалим.
+        progress::Show();
+        HoldGameLoop();
+        LogLine("game loop held for update");
+        progress::SetStatus(L"Checking...");
+        progress::SetPercent(5);
 
         std::wstring stagingDir = (fs::path(root) / kStagingDirName).wstring();
         std::error_code ec;
@@ -351,20 +421,54 @@ namespace updater {
 
         std::vector<std::pair<std::wstring, std::wstring>> staged; // {stagedAbs, targetAbs}
 
-        for (const auto& item : outdated) {
+        const int total = (int)outdated.size();
+        for (int i = 0; i < total; ++i) {
+            const auto& item = outdated[i];
+            progress::SetStatus(L"Downloading: " + Utf8ToWide(item.rel));
+            DlProgressCtx ctx{ i, total };
             std::wstring stagedAbs = (fs::path(stagingDir) / Utf8ToWide(item.rel)).wstring();
-            if (!DownloadFile(fileUrl, item.rel, stagedAbs))
+            if (!DownloadFile(fileUrl, item.rel, stagedAbs, &ctx)) {
+                LogLine("download FAILED: " + item.rel);
                 continue;
-            if (ToLower(Md5OfFile(stagedAbs)) != item.expected)
+            }
+            if (ToLower(Md5OfFile(stagedAbs)) != item.expected) {
+                LogLine("md5 mismatch: " + item.rel);
                 continue;
+            }
+            LogLine("downloaded ok: " + item.rel);
             staged.push_back({ stagedAbs, item.local });
         }
 
         if (staged.empty() && toDelete.empty()) {
+            LogLine("nothing staged and nothing to delete -> no restart");
+            ReleaseGameLoop(); // рестарта не будет — отпускаем игру
+            progress::Close();
             fs::remove_all(stagingDir, ec);
             return;
         }
 
+        progress::SetStatus(L"Applying update...");
+        progress::SetPercent(96);
+
+        // В лог — что именно уйдёт на удаление вспомогательному процессу.
+        for (const auto& d : toDelete) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, d.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string s(n > 0 ? n - 1 : 0, '\0');
+            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, d.c_str(), -1, &s[0], n, nullptr, nullptr);
+            LogLine("queued for delete: " + s);
+        }
+
+        progress::SetStatus(L"Reloading...");
+        progress::SetPercent(100);
+        LogLine("launching WavesUpdater: copy=" + std::to_string(staged.size())
+            + " delete=" + std::to_string(toDelete.size()));
+
         LaunchUpdaterAndExit(stagingDir, staged, toDelete); // не возвращается при успехе
+
+        // Сюда попадаем только если запуск апдейтера не удался — отпускаем игру
+        // и снимаем плашку, чтобы клиент продолжил работу без обновления.
+        LogLine("WavesUpdater launch failed -> continuing without update");
+        ReleaseGameLoop();
+        progress::Close();
     }
 }
