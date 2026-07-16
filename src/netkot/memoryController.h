@@ -30,10 +30,12 @@ namespace fs = std::filesystem;
 using namespace xocore;
 
 namespace memoryCtrl {
+	inline xocore::tMemoryDeallocate* origDeallocatorCustom;
+	inline xocore::tMemoryDeallocateFallback* origDeallocatorFallback;
+
 	inline tGetFileData* origGetFileData;
 	inline tGetFileList* origGetFileList;
-	inline tMemoryDeallocate* origDeallocator;
-	inline tMemoryDeallocateFeature* origDeallocatorFeature;
+	
 	inline tReadFile* origReadFile;
 	inline tReadAsset* origReadAsset;
 
@@ -65,9 +67,11 @@ namespace memoryCtrl {
 	
 	__int64* FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4);
 
-	char FakeDeallocator(__int64 a1, void* block);
+	//char FakeDeallocator(__int64 a1, void* block);
+	//__int64* FakeDeallocatorFeature(void* block);
 
-	__int64* FakeDeallocatorFeature(void* block);
+	char __fastcall FakeDeallocatorCustom(unsigned __int64 block);
+	void __fastcall FakeDeallocatorFallback(__int64 block);
 
 	void ProcessPngFiles(std::vector<std::pair<std::string, std::string>> files_to_convert, std::filesystem::path hash_cache_path, json hash_cache);
 	void ProcessPngFilesThread();

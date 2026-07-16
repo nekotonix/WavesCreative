@@ -1,7 +1,9 @@
 ﻿#include "unlimitEditor.h"
+#include "../util/wavesdiag.h"
 
 char Editor::FakeShowError(int64_t state)
 {
+	WAVES_HOOK("FakeShowError");
 	if ((GetAsyncKeyState('Z') & 0x8000 && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) || forceDisableErrors)
 		return 1; //no error
     
@@ -10,6 +12,7 @@ char Editor::FakeShowError(int64_t state)
 
 char* Editor::FakeTurnBackPart(char* a1, unsigned int a2, unsigned int a3)
 {
+	WAVES_HOOK("FakeTurnBackPart");
 	if (GetAsyncKeyState('Z') & 0x8000 && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)   )
 		return 0;
 

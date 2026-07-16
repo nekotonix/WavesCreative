@@ -1,4 +1,5 @@
 ﻿#include "networksysController.h"
+#include "../util/wavesdiag.h"
 
 //Э¾ ЫУЫ ²‗¯ ­УЯ¯‗УХ‗ хУµХ   ЭХ юЭУ■
 
@@ -18,6 +19,7 @@ namespace networkCtrl {
 	}
 
 	bool FakeIsRunningWithMake(__int64 pThis) {
+		WAVES_HOOK("FakeIsRunningWithMake");
 		TryRunServer* triedOpen;
 		TryCloseServer* triedClose;
 		TryConnectServer* tryconn;

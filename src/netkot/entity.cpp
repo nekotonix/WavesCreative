@@ -193,13 +193,43 @@ std::string GenerateRandomName(size_t length) {
 	return random_str;
 }
 
+// Безопасное чтение памяти игры: ReadProcessMemory не кидает AV на плохом
+// указателе, а просто возвращает FALSE
+template <typename T>
+static bool SafeReadMem(uintptr_t addr, T& out) {
+	SIZE_T n = 0;
+	return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)addr, &out, sizeof(T), &n) && n == sizeof(T);
+}
+
 EntityStruct* SpawnEntity(const char* defName, const char* mobName, Transform initTransform) {
-	uintptr_t* first = *(uintptr_t**)xocore::Entities::vQwordForSpawn;
-	__int64 hashed_def = 0;
-	if (!SearchDefInTable(&hashed_def, defName)) {
-		printf("Failed to get def");
+	// пошаговая диагностика: спавн в рантайме нестабилен, лог показывает где обрыв
+	printf("[spawn] tid=%lu def=%s\n", GetCurrentThreadId(), defName ? defName : "(null)");
+
+	if (!xocore::Entities::vQwordForSpawn) {
+		printf("[spawn] vQwordForSpawn is null (pattern not found)\n");
 		return nullptr;
 	}
+	uintptr_t first_raw = 0;
+	if (!SafeReadMem((uintptr_t)xocore::Entities::vQwordForSpawn, first_raw) || !first_raw) {
+		printf("[spawn] *vQwordForSpawn unreadable/null (vQwordForSpawn=%p)\n",
+			(void*)xocore::Entities::vQwordForSpawn);
+		return nullptr;
+	}
+	uintptr_t* first = (uintptr_t*)first_raw;
+
+	uintptr_t spawnTarget = 0;
+	if (!SafeReadMem((uintptr_t)(first + 3), spawnTarget) || !spawnTarget) {
+		printf("[spawn] first[3] unreadable/null (first=%p)\n", (void*)first);
+		return nullptr;
+	}
+
+	__int64 hashed_def = 0;
+	if (!SearchDefInTable(&hashed_def, defName)) {
+		printf("[spawn] def '%s' not found in table\n", defName);
+		return nullptr;
+	}
+	printf("[spawn] first=%p target=%p hashed=%p — calling fSpawnEntity\n",
+		(void*)first, (void*)spawnTarget, (void*)hashed_def);
 	unsigned __int16 idk1 = 67; //43 00
 	alignas(16) char zeros[16] = { 0 };
 	hyestr nameStr;
@@ -215,9 +245,9 @@ EntityStruct* SpawnEntity(const char* defName, const char* mobName, Transform in
 	nameStr.length = strlen(nameStr.data);
 
 	__int32 sx = -1;
-	__debugbreak();
-	__int64 retaddr = xocore::Entities::fSpawnEntity(*(uintptr_t**)(first + 3), (unsigned __int16**)hashed_def, &idk1, zeros, &nameStr, 1, 0LL, &initTransform, 0, &sx, 0);
+	__int64 retaddr = xocore::Entities::fSpawnEntity((uintptr_t*)spawnTarget, (unsigned __int16**)hashed_def, &idk1, zeros, &nameStr, 1, 0LL, &initTransform, 0, &sx, 0);
 
+	printf("[spawn] fSpawnEntity returned %p\n", (void*)retaddr);
 	return (EntityStruct*)retaddr;
 }
 
@@ -225,6 +255,8 @@ void DespawnEntity(EntityStruct* entity) {
 	xocore::Entities::fDespawnEntity(entity, 0);
 }
 void SetProperty(EntityStruct* entity, const char* key, const char* val) {
+	// спавн может вернуть nullptr (нет def / лимит энтитей) — не падаем
+	if (!entity || !entity->methods || !entity->methods->fSetProp || !key || !val) return;
 	entity->methods->fSetProp(entity, key, val);
 }
 
@@ -278,6 +310,31 @@ const char* GetEntityDefName(EntityStruct* entity) {
 }
 std::string GetEntityName(EntityStruct* entity) {
 	return "";
+}
+
+// Имя entity в мире (та же логика, что CheckEntityPrefix, но возвращает строку).
+// При любой невалидности возвращает "".
+std::string GetEntityWorldName(EntityStruct* entity) {
+	if (!entity || !xocore::vStringTableArray) return "";
+
+	uint32_t name_info = 0;
+	if (!SafeReadMem((uintptr_t)entity + 28, name_info)) return "";
+	uint16_t name_offset = (uint16_t)name_info;
+	uint16_t table_index = (name_info >> 16) & 0xFFF;
+
+	uintptr_t string_table = 0;
+	if (!SafeReadMem((uintptr_t)xocore::vStringTableArray + 8ull * table_index, string_table)) return "";
+	if (!string_table) return "";
+
+	uint32_t str_len = 0;
+	if (!SafeReadMem(string_table + name_offset + 8, str_len)) return "";
+	if (str_len == 0 || str_len > 255) return "";
+
+	char buf[256] = {};
+	SIZE_T n = 0;
+	if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(string_table + name_offset + 12), buf, str_len, &n) || n != str_len)
+		return "";
+	return std::string(buf, str_len);
 }
 
 EntityStruct* CarEditorGetGhostPart() {

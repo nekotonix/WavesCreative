@@ -19,6 +19,7 @@ extern EntityStruct* SpawnEntity(const char* defName, const char* mobName, Trans
 extern void DespawnEntity(EntityStruct* entity);
 extern const char* GetEntityDefName(EntityStruct* entity); //+0x20 is const char* Name
 extern std::string GetEntityName(EntityStruct* entity); //+0x20 is const char* Name
+extern std::string GetEntityWorldName(EntityStruct* entity); //имя в мире через string table (пустая строка при неудаче)
 extern void SetProperty(EntityStruct* entity, const char* key, const char* val);
 extern EntityStruct* SpawnEntity(const char* defName, const char* mobName);
 extern bool TraceLine(const Vec3& start, const Vec3& end, bool onlyStatic, TraceLineResult& outResult);

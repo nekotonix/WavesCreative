@@ -26,8 +26,15 @@ namespace memory
 		return static_cast<std::uintptr_t>(relAddr + 4 + *reinterpret_cast<std::int32_t*>(relAddr));
 	}
 
-	// simple Pattern/AOB/Signature scanner
-	std::uint8_t* PatternScan(const char* pattern, LPCWSTR moduleName = nullptr) noexcept;
+	// simple Pattern/AOB/Signature scanner.
+	// sigName - человекочитаемое имя сигнатуры (для лога битых сигнатур). Если
+	// паттерн не найден - имя+паттерн записываются в wdiag::RecordScanFailure
+	// (а не показывается MessageBox на каждую отдельно).
+	std::uint8_t* PatternScan(const char* pattern, LPCWSTR moduleName = nullptr, const char* sigName = nullptr) noexcept;
+
+	// Тихий вариант: только ищет, ничего не логирует и не показывает. Для
+	// self-test проверки сигнатур (xocore::RunSignatureDiagnostics).
+	std::uint8_t* PatternScanQuiet(const char* pattern, LPCWSTR moduleName = nullptr) noexcept;
 
 
 	//std::uint8_t* OpToAddr(std::uint8_t* pointer, int opLoc, int opLen, const char* moduleName = nullptr) noexcept;

@@ -1,4 +1,7 @@
 ﻿#include "memoryController.h"
+#include "../util/wavesdiag.h"
+#include <algorithm>
+using std::min; using std::max;   // MSVC pulls min/max macros from <windows.h>; MinGW does not.
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 //👉👈
@@ -252,6 +255,7 @@ namespace memoryCtrl {
 	}
 
 	__int64* FakeReadFile(__int64* a1, poebota* path_data, __int64 a3, unsigned int a4) {
+		WAVES_HOOK("FakeReadFile");
 		printf("Fake read %s (%lld, %d, %lld)\n", path_data->data, a3, a4, a1);
 		char* data = reinterpret_cast<char*>(path_data->data);
 		if (strcmp(data, "gamedata/camera-animations.xml") == 0)
@@ -426,6 +430,7 @@ namespace memoryCtrl {
 	}
 
 	__int64* FakeFileList(poebotaRes* result, poebota* input, int limit) {
+		WAVES_HOOK("FakeFileList");
 		static char buffer[MAX_PATH_LEN]; // game limit is 268
 		sprintf_s(buffer, sizeof(buffer), "%s", (char*)&(input->data[0]));
 		printf("FakeFileList: %s\n", buffer);
@@ -455,7 +460,7 @@ namespace memoryCtrl {
 		return 0;
 	}
 
-	char FakeDeallocator(__int64 a1, void* block) {
+	/*char FakeDeallocator(__int64 a1, void* block) {
 		uintptr_t blockAddress = reinterpret_cast<uintptr_t>(block);
 		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), blockAddress);
 		if (it != MyFreeS.end()) {
@@ -473,6 +478,29 @@ namespace memoryCtrl {
 			return nullptr;
 		}
 		return origDeallocatorFeature(block);
+	}*/
+	char __fastcall FakeDeallocatorCustom(unsigned __int64 block) {
+		WAVES_HOOK("FakeDeallocatorCustom");
+		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
+		if (it != MyFreeS.end()) {
+			// Если блок наш, возвращаем 1 (успех).
+			// Это скажет движку: "блок успешно удален", и он не пойдет вызывать HeapFree.
+			return 1;
+		}
+		return origDeallocatorCustom(block);
+	}
+
+	// 2. Хук запасного аллокатора (sub_1422878FC)
+	void __fastcall FakeDeallocatorFallback(__int64 block) {
+		WAVES_HOOK("FakeDeallocatorFallback");
+		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
+		if (it != MyFreeS.end()) {
+			// Очищаем так, как ты это делал раньше в FakeDeallocatorFeature
+			free(reinterpret_cast<void*>(block));
+			MyFreeS.erase(it);
+			return;
+		}
+		origDeallocatorFallback(block);
 	}
 	/*
 	{
@@ -487,6 +515,7 @@ namespace memoryCtrl {
 
 #pragma region routeFiles
 	__int64* FakeFileData(poebota* path_data, __int64* optional_buffer) {
+		WAVES_HOOK("FakeFileData");
 		//можно использовать для пероенаправления путей. например распаковать игру в C:/mods/ucross/ и загружаться оттуда, эта функция хавает пути типа C:/
 		//utils::FakeLog(NULL, NULL, NULL, "requested bb (%d): %s",path_data->size, path_data->data);
 		//ориг
@@ -770,6 +799,7 @@ bool EndsWith(const char* str, const char* suffix)
 }
 
 __int64* memoryCtrl::FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4) {
+	WAVES_HOOK("FakeReadAsset");
 	printf("Read asset: %s %d %d\n", a2->data,a3,a4);
 
 	std::string targetPath = "";

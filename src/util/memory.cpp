@@ -1,7 +1,10 @@
 ﻿#pragma once
 #include "memory.h"
+#include "wavesdiag.h"
+#include <cstring>   // std::strlen (MSVC pulled this in transitively)
 
-std::uint8_t* memory::PatternScan(const char* pattern, LPCWSTR moduleName) noexcept
+// Ядро сканера: только ищет паттерн, без побочных эффектов (лог/MessageBox).
+static std::uint8_t* ScanCore(const char* pattern, LPCWSTR moduleName) noexcept
 {
     static auto patternToByte = [](const char* pattern) noexcept -> const std::vector<std::int32_t>
         {
@@ -59,10 +62,24 @@ std::uint8_t* memory::PatternScan(const char* pattern, LPCWSTR moduleName) noexc
         if (found)
             return &scanBytes[i];
     }
-    //MessageBoxA(NULL, "Initialization error.\nCode: 37\nSpec: Update signs.", "Waves::ERROR", MB_OK);
-    MessageBoxA(NULL, pattern, "Waves::ERROR", MB_OK);
-    //throw "ERROR: SIGNATURE SEARCH FAILED!";
     return nullptr;
+}
+
+std::uint8_t* memory::PatternScan(const char* pattern, LPCWSTR moduleName, const char* sigName) noexcept
+{
+    std::uint8_t* result = ScanCore(pattern, moduleName);
+    if (result == nullptr)
+    {
+        // Раньше здесь был MessageBox на КАЖДУЮ битую сигнатуру. Теперь все
+        // провалы копятся в один файл (wdiag::FlushScanFailures их выгрузит).
+        wdiag::RecordScanFailure(sigName, pattern);
+    }
+    return result;
+}
+
+std::uint8_t* memory::PatternScanQuiet(const char* pattern, LPCWSTR moduleName) noexcept
+{
+    return ScanCore(pattern, moduleName);
 }
 
 std::uint8_t* memory::OpToAddr(std::uint8_t* instructionPtr, int offsetLocation, int instructionLength) noexcept

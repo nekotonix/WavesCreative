@@ -244,6 +244,7 @@ copy "$(TargetPath)" "A:\CrossProj\sassaut\PIXEL\bin\win64\libwaveneko.dll"</Com
     <ClCompile Include="src\util\gui\ImGuizmo.cpp" />
     <ClCompile Include="src\util\gui\WorldEditor.cpp" />
     <ClCompile Include="src\util\memory.cpp" />
+    <ClCompile Include="src\util\wavesdiag.cpp" />
     <ClCompile Include="src\util\OverlayManager.cpp" />
     <ClCompile Include="src\util\localGameReplay.cpp" />
   </ItemGroup>
@@ -314,6 +315,7 @@ copy "$(TargetPath)" "A:\CrossProj\sassaut\PIXEL\bin\win64\libwaveneko.dll"</Com
     <ClInclude Include="src\util\gui\ImGuizmo.h" />
     <ClInclude Include="src\util\gui\WorldEditor.h" />
     <ClInclude Include="src\util\memory.h" />
+    <ClInclude Include="src\util\wavesdiag.h" />
     <ClInclude Include="src\util\OverlayManager.h" />
     <ClInclude Include="src\util\pch.h" />
     <ClInclude Include="src\util\localGameReplay.h" />

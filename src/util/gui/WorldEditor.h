@@ -18,10 +18,12 @@ enum class LayoutPreset {
 	Blender
 };
 
+struct MapObject; // определён в WorldEditor.cpp
+
 class WorldEditor {
 private:
-	EntityStruct* raycastedEntity;
-	Vec3 raycastHitPos;
+	EntityStruct* raycastedEntity = nullptr;
+	Vec3 raycastHitPos{};
 
 	ImGuizmo::OPERATION currentGizmoOperation = ImGuizmo::TRANSLATE;
 	ImGuizmo::MODE currentGizmoMode = ImGuizmo::WORLD;
@@ -30,7 +32,7 @@ private:
 	bool EditorMinimized = false;
 
 	void SpawnEntity(GameCamera* cameraPtr, const char* def, bool isProp, float distance, const char* mobName);
-	
+
 	ImVec2 GetMouseClientPos();
 	bool DoRayCastFromCamera(TraceLineResult* result);
 	void DrawRayCastInfo();
@@ -40,12 +42,32 @@ private:
 	//input-connectedc
 	void HandleEntitySelection();
 
+	//выделение: иерархия <-> мир
+	void SyncSelectionFromHierarchy();
+	void SyncHierarchyFromSelection();
+	void DeleteSelectedObjects(int contextIndex);
+	void DuplicateSelectedObjects(int contextIndex);
+
+	//применение флагов к живой entity
+	void SetObjectVisible(MapObject& obj, bool visible);   // hide = despawn, show = respawn
+	void ApplyObjectPhysics(MapObject& obj);               // SetProperty("collision", ...)
+
+	//save/load (.mxml, формат оригинальной игры)
+	bool SaveSceneFile(const std::string& path);
+	bool SavePropsFile(const std::string& path);
+	bool LoadMxmlFile(const std::string& path);
+	void DoSave();
+	void DoSaveAs();
+	void DoSaveMap();
+	void DoLoad();
+
 	//windows
 	void DrawGizmo();
 	void DrawEditor();
 	void DrawHierarchy();
 	void DrawToolbar();
 	void DrawCreateModal();
+	void DrawSettingsPopup();
 #ifdef BLENDER_PANEL
 	void DrawLeftSidebar();
 #endif

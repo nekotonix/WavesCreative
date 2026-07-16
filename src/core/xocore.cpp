@@ -1,9 +1,14 @@
 ﻿#pragma once
 #include "xocore.h"
 #include <string>
-//#include <atomic>
+#include <thread>
+#include <chrono>
+#include <fstream>
+#include <vector>
+#include <utility>
 #include <TlHelp32.h>
 #include "../util/memory.h"
+#include "../util/wavesdiag.h"
 
 #include "../util/console.h"
 #include "../netkot/curlik.h"
@@ -18,14 +23,14 @@ struct PatternConfig {
     //InitializeVariables
     std::string vGlobalLuaStateZ = "48 8B 15 ? ? ? ? 89 42";
     std::string vTempProtoKey = "48 8D 15 ? ? ? ? 48 83 E9 ? 41 B8";
-    std::string vTempRakNetKeyPublic = "48 8D 05 ? ? ? ? 44 8B BD";
-    std::string vTempRakNetKeyPrivate = "4C 8D 05 ? ? ? ? 45 33 C9 48 8D 15";
+    std::string vTempRakNetKeyPublic = "48 8D 15 ? ? ? ? 66 89 44 24 ? 45 33 C9";
+    std::string vTempRakNetKeyPrivate = "4C 8D 05 ? ? ? ? 0F B7 42 ? 48 8B D9";
 
-    std::string vPatchLanLocator = "74 ? FF C8 83 F8 ? 77 ? 85 FF"; //меняем поведение исходника
+    std::string vPatchLanLocator = "74 ? 83 F8 ? 74 ? 83 C0 ? 83 F8 ? 77 ? 44 39 BE"; //меняем поведение исходника
     //this!
-    std::string vPatchLanMultiplayer = "74 ? FF C8 83 F8 ? 77 ? 4C 8D 0D ? ? ? ? 33 D2 41 B8 ? ? ? ? 48 8D 0D ? ? ? ? E8 ? ? ? ? 32 C0 48 81 C4 ? ? ? ? 41 5C";
+    std::string vPatchLanMultiplayer = "74 ? 83 C0 ? 83 F8 ? 77 ? 4C 8D 0D";
 
-    std::string vNetworkSystem = "48 8D 05 ? ? ? ? 4C 89 79 ? 48 8B F9";
+    std::string vNetworkSystem = "48 8D 05 ? ? ? ? ? ? ? 48 8D 05 ? ? ? ? 4C 89 61";
 
     //std::string fServerKick = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 80 3D";
     std::string fRandomBotName = "48 89 6C 24 20 56 41 56 41 57 48 83 EC 20 4C 8D 35";
@@ -45,13 +50,15 @@ struct PatternConfig {
 
     std::string fGetFileData = "44 88 44 24 18 48 89 54 24 10 55 53 56 57 41 56";
     std::string fGetFileList = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 20 44 89 44 24 18 55";
-    std::string fMemoryDeallocate = "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8D 4A ? BE ? ? ? ? 48 81 E1 ? ? ? ? 48 0F 4E CE 48 85 C9 74 ? 48 8B C2 48 2B C1 48 81 C1 ? ? ? ? 48 C1 E8 ? ? ? ? ? 48 C1 E0 ? 48 03 C8 8B 41 ? 48 2B C8 F6 41 ? ? 75 ? 48 8B 71 ? EB ? E8 ? ? ? ? 48 8B F0 65 48 8B 0C 25 ? ? ? ? BD ? ? ? ? ? ? ? ? ? ? ? 75 ? E8 ? ? ? ? BB ? ? ? ? B8 ? ? ? ? 48 03 DF 86 43 ? 84 C0 74 ? 0F B6 43 ? 84 C0 74 ? 0F 1F 44 00 ? F3 90 0F B6 43 ? 84 C0 75 ? B8 ? ? ? ? 86 43 ? 84 C0 75 ? ? ? ? ? 75 ? E8 ? ? ? ? 80 7B ? ? 74 ? B8 ? ? ? ? 86 05 ? ? ? ? 84 C0 74 ? 66 66 0F 1F 84 00 ? ? ? ? 0F B6 05 ? ? ? ? 84 C0 74 ? 0F 1F 44 00 ? F3 90 0F B6 05 ? ? ? ? 84 C0 75 ? B8 ? ? ? ? 86 05 ? ? ? ? 84 C0 75 ? 48 29 35";
-    std::string fMemoryDeallocateFeature = "4C 8D 49 ? B8";
-    std::string fReadFile = "40 53 55 57 41 55 41 57 48 83 EC 50";
+    
+    std::string fMemoryDeallocate = "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8B D9 48 85 C9";  //LARGEPENIS //P
+    std::string fMemoryDeallocateFallback = "48 83 EC ? 48 85 C9 74 ? 48 83 E1";  //LARGEPENIS //P
+    
+    std::string fReadFile = "48 89 5C 24 ? 56 57 41 54 48 83 EC ? 83 B9"; //LARGEPENIS //P
 
-    std::string fReadLua = "48 89 4C 24 08 55 53 56 41 55 41 57 48 8D AC 24 30 FE";
+    std::string fReadLua = "48 89 5C 24 ? 48 89 74 24 ? 48 89 4C 24 ? 55 41 54"; //LARGEPENIS //P
 
-    std::string fLuaAddCFunction = "40 53 57 41 57 48 83 EC 20 48 83";
+    std::string fLuaAddCFunction = "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? ? ? ? ? 48 8B FA 48 8B F1 75"; //LARGEPENIS //P
     std::string fluaL_checklstring = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 49 8B F0 8B EA";
 
     std::string vSpeedLimit = "F3 0F 10 05 ? ? ? ? 89 85";
@@ -78,7 +85,7 @@ struct PatternConfig {
 
 
     //unlimit
-    std::string fShowError = "48 89 4C 24 ? 55 53 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8B F9 8B 89"; //THIS
+    std::string fShowError = "48 89 4C 24 ? 55 53 41 56 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 4C 8B F1"; 
     std::string fTurnBackPart = "48 89 6C 24 18 48 89 74 24 20 41 56 48 83 EC 40 48 8B 01";
 
     //ЕНТИТИ
@@ -101,7 +108,7 @@ struct PatternConfig {
 
 
     //testing
-    std::string fReadScene = "48 89 5C 24 ? 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8D B1";
+    std::string fReadScene = "4C 89 44 24 ? 48 89 4C 24 ? 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8D B9";
     std::string fGAMELOOP = "48 89 5C 24 ? 57 48 83 EC ? 0F 29 7C 24 ? 48 89 B4 24";
     std::string fReaderCtor = "4C 8B C9 48 C7 41";
     std::string fReaderDtor = "48 89 5C 24 ? 57 48 83 EC ? 48 8B D9 E8 ? ? ? ? 33 FF 89 BB";
@@ -244,8 +251,8 @@ void xocore::NetScrap(std::string ApiSignUrl, std::string GameVersion) {
                 g_PatternConfig.fMemoryDeallocate = json["fMemoryDeallocate"];
             }
 
-            if (json.contains("fMemoryDeallocateFeature") && json["fMemoryDeallocateFeature"].is_string()) {
-                g_PatternConfig.fMemoryDeallocateFeature = json["fMemoryDeallocateFeature"];
+            if (json.contains("fMemoryDeallocateFallback") && json["fMemoryDeallocateFallback"].is_string()) {
+                g_PatternConfig.fMemoryDeallocateFallback = json["fMemoryDeallocateFallback"];
             }
 
             if (json.contains("fReadFile") && json["fReadFile"].is_string()) {
@@ -394,6 +401,118 @@ void xocore::NetScrap(std::string ApiSignUrl, std::string GameVersion) {
             //}
         }
     }
+
+    // сигнатуры с сервера получены (или их нет - используем дефолтные)
+    xocore::signaturesFetched.store(true);
+}
+
+// ---------------------------------------------------------------------------
+//  Диагностика сигнатур (self-test)
+// ---------------------------------------------------------------------------
+namespace {
+    // Реестр всех сигнатур: имя -> ссылка на строку паттерна в g_PatternConfig.
+    // ВАЖНО: при добавлении новой сигнатуры в PatternConfig - допиши строку
+    // P(имя) сюда, иначе self-test её не проверит. Сами байты паттерна тут не
+    // дублируются (берём по адресу поля), так что испортить паттерн нельзя.
+    std::vector<std::pair<const char*, const std::string*>> AllPatterns()
+    {
+#define P(field) { #field, &g_PatternConfig.field }
+        return {
+            P(fAddCommandToBuffer), P(fExecuteCommandBuffer), P(fGetClientLogs), P(fGetLink),
+            P(vGlobalLuaStateZ), P(vTempProtoKey), P(vTempRakNetKeyPublic), P(vTempRakNetKeyPrivate),
+            P(vPatchLanLocator), P(vPatchLanMultiplayer), P(vNetworkSystem),
+            P(fRandomBotName), P(vBotClassOffset), P(fSpawnBot),
+            P(flua_pushlstring), P(fLuaLoad), P(fLuaPcall),
+            P(vui_inspector), P(vcam_carDebugSettings), P(vcinematic_editor), P(vcar_physics_imgui),
+            P(fGetFileData), P(fGetFileList), P(fMemoryDeallocate), P(fMemoryDeallocateFallback),
+            P(fReadFile), P(fReadLua), P(fLuaAddCFunction), P(fluaL_checklstring), P(vSpeedLimit),
+            P(mPatchPasteDesignLength_p1), P(mPatchPasteDesignLength_p2),
+            P(mPatchPasteDesignLength_p3), P(mPatchPasteDesignLength_p4),
+            P(fGpuFeatureLevel), P(fShowError), P(fTurnBackPart),
+            P(vStringTableArray), P(vEntitiesTable), P(vSomeEntitiesMask), P(fSetPos),
+            P(fGetClassByName), P(vIegCam), P(vFovCvar),
+            P(fSpawnEntity), P(fHashDefName), P(fSearchDefByHash),
+            P(vSomeQwordForSearch), P(vQwordForSpawn), P(fDespawnEntity),
+            P(fTraceLine), P(vQwordForTraceLine), P(fReadScene), P(fGAMELOOP),
+            P(fReaderCtor), P(fReaderDtor), P(vPatchReplay), P(fStartReplayRecord), P(fIsHangar),
+            P(fGetLocalizeNames), P(vIsReplayPlaying), P(fReadAsset), P(vMagicXmm),
+            P(vCarEditor), P(vCarEditorMaxEntities), P(vCarEditorEntityChunks),
+            P(fPlaceCarPart), P(fTakeCarPart),
+        };
+#undef P
+    }
+}
+
+void xocore::WaitForSignatures(unsigned int timeoutMs) noexcept
+{
+    unsigned int waited = 0;
+    while (!xocore::signaturesFetched.load() && waited < timeoutMs)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        waited += 50;
+    }
+}
+
+int xocore::RunSignatureDiagnostics() noexcept
+{
+    auto patterns = AllPatterns();
+
+    struct Row { const char* name; const std::string* pat; std::uint8_t* addr; };
+    std::vector<Row> rows;
+    rows.reserve(patterns.size());
+
+    std::uintptr_t base = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
+    int failed = 0;
+
+    for (auto& kv : patterns)
+    {
+        std::uint8_t* addr = memory::PatternScanQuiet(kv.second->c_str());
+        if (addr == nullptr)
+            ++failed;
+        rows.push_back(Row{ kv.first, kv.second, addr });
+    }
+
+    std::string path = wdiag::GetOutputDir() + "signature_report.txt";
+    if (std::ofstream out{ path, std::ios::trunc })
+    {
+        SYSTEMTIME st; GetLocalTime(&st);
+        char stamp[32];
+        snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d %02d:%02d:%02d",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+        out << "--- WavesDiag :: signature test ---\n";
+        out << "time     : " << stamp << "\n";
+        out << "module   : 0x" << std::hex << base << std::dec << "\n";
+        out << "total    : " << rows.size() << "\n";
+        out << "FAILED   : " << failed << "\n";
+        out << "----------------------------------------------------\n\n";
+
+        if (failed > 0)
+        {
+            out << "### BROKEN (" << failed << ") ###\n";
+            out << "Эти паттерны не нашлись - обнови их на сервере sign:\n\n";
+            for (auto& r : rows)
+            {
+                if (r.addr != nullptr) continue;
+                out << "  [FAIL] " << r.name << "\n";
+                out << "         " << *r.pat << "\n\n";
+            }
+            out << "----------------------------------------------------\n\n";
+        }
+
+        out << "### WORKING: (" << (rows.size() - failed) << ") ###\n\n";
+        for (auto& r : rows)
+        {
+            if (r.addr == nullptr) continue;
+            std::uintptr_t a = reinterpret_cast<std::uintptr_t>(r.addr);
+            out << "  [ OK ] " << r.name
+                << "   @ 0x" << std::hex << a
+                << "  (+0x" << (a - base) << ")" << std::dec << "\n";
+        }
+        out.flush();
+    }
+
+    return failed;
 }
 
 bool xocore::Setup()
@@ -432,7 +551,7 @@ bool xocore::Setup()
     fGetFileList = (tGetFileList*)memory::PatternScan(g_PatternConfig.fGetFileList.c_str());
     fGetFileData = (tGetFileData*)memory::PatternScan(g_PatternConfig.fGetFileData.c_str());
     fMemoryDeallocate = (tMemoryDeallocate*)memory::PatternScan(g_PatternConfig.fMemoryDeallocate.c_str());
-    fMemoryDeallocateFeature = (tMemoryDeallocateFeature*)memory::PatternScan(g_PatternConfig.fMemoryDeallocateFeature.c_str());
+    fMemoryDeallocateFallback = (tMemoryDeallocateFallback*)memory::PatternScan(g_PatternConfig.fMemoryDeallocateFallback.c_str());
     fReadFile = (tReadFile*)memory::PatternScan(g_PatternConfig.fReadFile.c_str());
     fluaL_checklstring = (tluaL_checklstring*)memory::PatternScan(g_PatternConfig.fluaL_checklstring.c_str());
     fGpuFeatureLevel = (tGpuFeatureLevel*)memory::PatternScan(g_PatternConfig.fGpuFeatureLevel.c_str());

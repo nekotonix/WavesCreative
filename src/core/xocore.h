@@ -1,6 +1,7 @@
 ﻿#pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <vector>
+#include <atomic>
 #include "../../include/lua5.1/lua.hpp"
 #include <Windows.h>
 #include <filesystem>
@@ -205,6 +206,18 @@ namespace xocore {
 	void PatchSources();
 	inline bool hooksInitialized = false;
 
+	// Выставляется в true в конце NetScrap (паттерны с сервера загружены или
+	// точно не придут). Нужно, чтобы self-test проверял актуальные сигнатуры.
+	inline std::atomic<bool> signaturesFetched{ false };
+
+	// Ждёт загрузки сигнатур с сервера (или таймаута, тогда идут дефолтные).
+	void WaitForSignatures(unsigned int timeoutMs) noexcept;
+
+	// Self-test: прогоняет ВСЕ сигнатуры (тихо), пишет отчёт
+	// "WavesDiag\\signature_report.txt" (что живо / что отвалилось) и
+	// возвращает число битых. Работает в Release, отладчик не нужен.
+	int RunSignatureDiagnostics() noexcept;
+
 	// Parent process path
 	inline std::string g_ParentProcessPath = "";
 
@@ -219,7 +232,10 @@ namespace xocore {
 	using tGetClientLogs = void(__fastcall)(void* unkn1, void* unkn2, const char* storageUrl, const char* sign);
 	inline tGetClientLogs* fGetClientLogs = nullptr;
 	
-	using tExecuteCommandBuffer = void(__fastcall)();
+	// NB: GCC can't parse the MSVC `void(__fastcall)()` form with an empty
+	// parameter list. On x64 there is only one calling convention, so dropping
+	// __fastcall here is behaviourally identical and builds on both compilers.
+	using tExecuteCommandBuffer = void(void);
 
 	inline tAddCommandToBuffer* fAddCommandToBuffer = nullptr;
 	inline tExecuteCommandBuffer* fExecuteCommandBuffer = nullptr;
@@ -368,10 +384,15 @@ namespace xocore {
 	inline tReaderDtor* fReaderDtor = nullptr;
 
 	//идут в паре. Можно найти в конце ui/test_layouts/*.xml
-	using tMemoryDeallocate = char __fastcall (__int64 a1, void* block);
+	//От 16.07.2026 поменяли
+	/*using tMemoryDeallocate = char __fastcall (__int64 a1, void* block);
 	inline tMemoryDeallocate* fMemoryDeallocate = nullptr;
 	using tMemoryDeallocateFeature = __int64* __fastcall (void* a1);
-	inline tMemoryDeallocateFeature* fMemoryDeallocateFeature = nullptr;
+	inline tMemoryDeallocateFeature* fMemoryDeallocateFeature = nullptr;*/
+	using tMemoryDeallocate = char __fastcall (unsigned __int64 block);
+	inline tMemoryDeallocate* fMemoryDeallocate = nullptr;
+	using tMemoryDeallocateFallback = __int64* __fastcall (__int64 block);
+	inline tMemoryDeallocateFallback* fMemoryDeallocateFallback = nullptr;
 
 	using tGpuFeatureLevel = __int64 __fastcall (__int64 a1);
 	inline tGpuFeatureLevel* fGpuFeatureLevel = nullptr;
@@ -432,7 +453,7 @@ namespace xocore {
 	inline tTraceLine* fTraceLine = nullptr; //функция со строкой # of calls to TraceLine
 	
 	using tGAMELOOP = LARGE_INTEGER __fastcall ();
-	inline tGAMELOOP* fGAMELOOP = nullptr; //буквально вся игра. главный поток.
+	inline tGAMELOOP* fGAMELOOP = nullptr; //буквально вся игра. главный поток. Ищем часть строки "Negative delta time detected,", идём вверх. Искомая функция должна иметь цикл и возвращаемое значение LARGE_INTEGER
 }
 
 

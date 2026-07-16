@@ -1,4 +1,5 @@
 ﻿#include "gameloopwork.h"
+#include "../util/wavesdiag.h"
 
 void GameLoopWork::AddTransformTask(EntityStruct* ent, const Transform& t) {
     if (!ent) return;
@@ -15,6 +16,14 @@ void GameLoopWork::PushFuncToMainThread(std::function<void()> func) {
 }
 
 LARGE_INTEGER __fastcall GameLoopWork::CustomGameLoop() {
+    WAVES_HOOK("CustomGameLoop");
+    // диагностика: с каких потоков вообще вызывается этот хук
+    static thread_local bool announced = false;
+    if (!announced) {
+        announced = true;
+        printf("[gameloop] tick from tid=%lu\n", GetCurrentThreadId());
+    }
+
     // 1. Забираем любые кастомные функции (лямбды)
     std::vector<std::function<void()>> frameFuncs;
     {
@@ -30,7 +39,8 @@ LARGE_INTEGER __fastcall GameLoopWork::CustomGameLoop() {
             func();
         }
         catch (...) {
-            MessageBoxA(MB_OK, "Exception in custom functions", "Debug", NULL);
+            // месседжбокс здесь блокировал главный поток игры на каждую ошибку
+            printf("GameLoopWork: exception in queued function\n");
         }
     }
 

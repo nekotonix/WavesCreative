@@ -1,60 +1,64 @@
 ﻿#include "WorldEditor.h"
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+#include <random>
+#include <memory>
+#include <atomic>
+#include "../../netkot/networksysController.h" // ExecuteLuaRpc для рантайм-спавна
+#include <commdlg.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "comdlg32.lib")
+#endif
+using std::min; using std::max;   // MSVC pulls min/max macros from <windows.h>; MinGW does not.
 enum class EditorTool { Select, Move, Rotate, Scale, Pivot };
 enum class TransformSpace { World, Local };
 enum class PivotMode { Center, Single, CustomPivot }; // Center=вокруг общего центра, Single=каждый вокруг себя, CustomPivot=вокруг поставленной точки
 
-// Dummy structure to demonstrate UI functionality
+// Объект карты. Может быть привязан к живой entity (entity != nullptr) —
+// тогда трансформ читается/пишется в движок. Непривязанные объекты
+// (например instance из props.mxml, которые нельзя заспавнить по Def)
+// живут только в списке и попадают в файл при сохранении как есть.
 struct MapObject {
     std::string name;
     std::string def;
     std::string entityClass;
     std::string group = "No Group";
     std::string customModel;
+    std::string guid;        // GUID из файла или сгенерированный
+    std::string skin;        // Skin / SkinName
+    // Все атрибуты исходного XML-элемента в оригинальном порядке.
+    // При сохранении переписываются только Pos/YPR/Scale и известные поля,
+    // остальное (decal-параметры, свет, и т.д.) уходит в файл нетронутым.
+    std::vector<std::pair<std::string, std::string>> attrs;
+    std::string engineName; // имя entity в движке (NSTK_... для наших спавнов) — для lua-деспавна
+    EntityStruct* entity = nullptr;
     bool selected = false;
     bool visible = true;
-    bool physics = true;
+    bool physics = true;     // collision="true" / CollisionType не Disabled
     bool isDev = false;
-    bool isProp = false;
+    bool isProp = false;     // instance из props.mxml (не Entity)
     float position[3] = { 0.f, 0.f, 0.f };
-    float rotation[3] = { 0.f, 0.f, 0.f };
+    float rotation[3] = { 0.f, 0.f, 0.f }; // YPR в градусах, как в mxml
     float scale[3] = { 1.f, 1.f, 1.f };
-
-    MapObject() = default;
-
-    MapObject(std::string name, std::string def, std::string entityClass,
-        std::string group = "No Group", std::string customModel = "",
-        bool selected = false, bool visible = true, bool physics = true,
-        bool isDev = false, bool isProp = false)
-        : name(std::move(name))
-        , def(std::move(def))
-        , entityClass(std::move(entityClass))
-        , group(std::move(group))
-        , customModel(std::move(customModel))
-        , selected(selected)
-        , visible(visible)
-        , physics(physics)
-        , isDev(isDev)
-        , isProp(isProp)
-    {
-        position[0] = position[1] = position[2] = 0.f;
-        rotation[0] = rotation[1] = rotation[2] = 0.f;
-        scale[0] = scale[1] = scale[2] = 1.f;
-    }
 };
 
 // ---------- global state ------------------------------------
-static std::vector<MapObject> mapObjects = {
-    { "SpawnPoint", "base_spawn", "SpawnPoint", "No Group", "", false, true,  false, false, false },
-    { "Wall_01",    "base_wall",  "Wall",       "No Group", "", false, true,  true,  false, false },
-    { "Wall_02",    "base_wall",  "Wall",       "No Group", "", false, true,  true,  false, true  },
-};
+static std::vector<MapObject> mapObjects;
 
 static EditorTool      currentTool = EditorTool::Select;
 static TransformSpace  currentSpace = TransformSpace::World;
 static PivotMode       currentPivot = PivotMode::Center;
 static LayoutPreset    currentPreset = LayoutPreset::Custom;
 static bool            showDevObjs = true;
-static bool            editorV2 = true;   // toggle V2 mode externally
+
+// пути последних загруженных/сохранённых файлов
+static std::string g_scenePath;
+static std::string g_propsPath;
+static float       g_spawnDistance = 15.f; // дистанция спавна перед камерой
+static bool        showSettingsPopup = false;
+// выключено по умолчанию: свободная камера летает на WASD и конфликтует
+static bool        g_toolHotkeys = false;
 
 // Пользовательская точка pivot (ПКМ в режиме Pivot)
 static bool hasPivot = false;
@@ -85,6 +89,237 @@ void UpdateStatusBar(const char* text, ImVec4 color) {
     statusBarColor = color;
     snprintf(statusBarText, sizeof(statusBarText), "%s", text);
 }
+
+static std::string GenerateGuid(); // определена ниже, в блоке MXML
+
+// Спавн идёт через главный поток игры (см. GameLoopWork) — оттуда лямбда
+// привязывает entity к записи по guid и взводит этот флаг, чтобы рендер-поток
+// пересобрал selectedEntities.
+static std::atomic<bool> g_selectionDirty{ false };
+
+// Находит запись по guid и привязывает свежезаспавненную entity.
+static void BindEntityByGuid(const std::string& guid, EntityStruct* ent, const std::string& engineName = "") {
+    if (!ent) return;
+    for (auto& o : mapObjects) {
+        if (o.guid == guid && !o.entity) {
+            o.entity = ent;
+            o.engineName = engineName;
+            break;
+        }
+    }
+    g_selectionDirty = true;
+}
+
+// ===================== РАНТАЙМ-СПАВН ЧЕРЕЗ СЕРВЕРНЫЙ LUA =====================
+// Нативный fSpawnEntity стабильно работает только в контексте загрузки сцены
+// (там живёт V2-переспавн пропов); из game-loop хука он кидает исключение.
+// Поэтому в рантайме спавним так же, как сама игра в своих gameplay-скриптах:
+// lua `SpawnEntity(def, name)` через ExecuteLuaRpc (тот же канал, что чат-
+// команда LuaRpc в ncmd.cpp). Lua сразу ставит entity на уникальную
+// сентинел-позицию высоко над картой; мы сканируем entity-реестр, находим её
+// по этой позиции, привязываем по guid и переносим настоящим fSetPos
+// (SafeSetPos), который в рантайме работает.
+
+// Каналы спавна, пробуются по очереди с таймаутом ~5с каждый:
+//  0 ScriptRun — консольная команда "scriptrun <lua>" (сценарный lua)
+//  1 LuaRpc    — ExecuteLuaRpc из сетевой таблицы (как чат-команда LuaRpc)
+//  2 Native    — прямой fSpawnEntity через game-loop очередь (может кидать)
+struct PendingSpawn {
+    std::string guid;
+    std::string def;
+    std::string name;   // уникальное имя entity (NSTK_...) — для последующего lua-деспавна
+    Transform   target;
+    Vec3        sentinel{};
+    int         attempt = 0;      // текущий канал (0..2)
+    bool        dispatched = false;
+    int         framesLeft = 300; // ~5 сек на канал
+};
+static std::vector<PendingSpawn> g_pendingSpawns;
+static int g_sentinelCounter = 0;
+
+static bool CanServerLua() {
+    return xocore::vGlobalLuaState && *reinterpret_cast<lua_State**>(xocore::vGlobalLuaState) &&
+        xocore::vNetworkFuncTable && xocore::flua_pushlstring && networkCtrl::GotPThis;
+}
+
+static bool ExecuteServerLua(const std::string& lua) {
+    if (!CanServerLua()) return false;
+    try {
+        lua_State* L = *reinterpret_cast<lua_State**>(xocore::vGlobalLuaState);
+        lua_pushnumber(L, 0); // clientIdx — на ком выполнять
+        xocore::flua_pushlstring(L, lua.c_str(), lua.length());
+        auto* luaexec = (networkCtrl::LuaRpc*)(xocore::vNetworkFuncTable)[NetworkTableFuncPosition::ExecuteLuaRpc];
+        luaexec(networkCtrl::pThisV, (__int64*)xocore::vGlobalLuaState);
+        return true;
+    }
+    catch (...) {
+        printf("WorldEditor: exception in ExecuteServerLua\n");
+        return false;
+    }
+}
+
+// В lua-строку идут только идентификаторы — вычищаем всё лишнее
+static std::string LuaSanitize(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s)
+        if (isalnum((unsigned char)c) || c == '_' || c == '/' || c == '.') out += c;
+    return out;
+}
+
+static Vec3 NextSentinelPos() {
+    int k = g_sentinelCounter++;
+    // сетка 64x64 с шагом 9м высоко над картой (ниже карты бывают kill-зоны)
+    return { -3200.f + (k % 64) * 9.f, 2800.f, -3200.f + ((k / 64) % 64) * 9.f };
+}
+
+static PendingSpawn MakePendingSpawn(const std::string& guid, const std::string& def, const Transform& target) {
+    PendingSpawn p;
+    p.guid = guid;
+    p.def = LuaSanitize(def);
+    p.name = "NSTK_";
+    for (char c : guid) if (c != '-') p.name += c; // уникально и lua-безопасно
+    p.target = target;
+    p.sentinel = NextSentinelPos();
+    return p;
+}
+
+static void AppendSpawnLua(std::string& script, const PendingSpawn& p) {
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+        "do local e = SpawnEntity(\"%s\", \"%s\") if e then e:SetPos(Vec3(%.2f,%.2f,%.2f)) end end ",
+        p.def.c_str(), p.name.c_str(), p.sentinel.x, p.sentinel.y, p.sentinel.z);
+    script += buf;
+}
+
+// Удаление entity из мира: lua Entity:Remove() по имени через оба канала
+// (второй раз FindEntityByName вернёт nil — безопасно), фолбэк — нативный
+// fDespawnEntity, если имени нет
+static void QueueEngineRemove(const std::string& engineName, EntityStruct* fallbackEnt) {
+    if (!engineName.empty()) {
+        std::string lua = "do local e = FindEntityByName(\"" + LuaSanitize(engineName) +
+            "\") if e then e:Remove() end end";
+        printf("WorldEditor: remove '%s' via lua\n", engineName.c_str());
+        BaseCommands::ExecuteLua(lua.c_str());
+        if (CanServerLua()) ExecuteServerLua(lua);
+        return;
+    }
+    if (fallbackEnt) {
+        GameLoopWork::PushFuncToMainThread([fallbackEnt]() {
+            try { DespawnEntity(fallbackEnt); }
+            catch (...) { printf("WorldEditor: exception in native despawn\n"); }
+            });
+    }
+}
+
+// Отправляет попытку спавна по текущему каналу pending'а
+static void DispatchSpawnAttempt(PendingSpawn& p) {
+    p.dispatched = true;
+    p.framesLeft = 300;
+
+    if (p.attempt == 0) {
+        // scriptrun: дебаг-консоль исполняет lua в сценарном окружении
+        std::string script;
+        AppendSpawnLua(script, p);
+        printf("WorldEditor: spawn '%s' via scriptrun\n", p.def.c_str());
+        BaseCommands::ExecuteLua(script.c_str());
+    }
+    else if (p.attempt == 1) {
+        std::string script;
+        AppendSpawnLua(script, p);
+        printf("WorldEditor: spawn '%s' via LuaRpc (channel %s)\n",
+            p.def.c_str(), CanServerLua() ? "ok" : "UNAVAILABLE");
+        if (!ExecuteServerLua(script))
+            p.framesLeft = 1; // канала нет — сразу к следующей попытке
+    }
+    else {
+        // нативный fSpawnEntity через игровой цикл — последний шанс.
+        // Спавним сразу в целевой трансформ, привязка по guid внутри лямбды.
+        printf("WorldEditor: spawn '%s' via native fSpawnEntity\n", p.def.c_str());
+        std::string guid = p.guid, def = p.def;
+        Transform t = p.target;
+        GameLoopWork::PushFuncToMainThread([guid, def, t]() {
+            try {
+                BindEntityByGuid(guid, ::SpawnEntity(def.c_str(), nullptr, t));
+            }
+            catch (...) {
+                printf("WorldEditor: native spawn exception for '%s'\n", def.c_str());
+            }
+            });
+    }
+}
+
+// Одиночный спавн (Create/Duplicate/Show)
+static bool QueueLuaSpawn(const std::string& guid, const std::string& def, const Transform& target) {
+    g_pendingSpawns.push_back(MakePendingSpawn(guid, def, target));
+    return true;
+}
+
+// Уже привязан? (нативный канал биндит напрямую, мимо сентинела)
+static bool IsGuidBound(const std::string& guid) {
+    for (auto& o : mapObjects)
+        if (o.guid == guid) return o.entity != nullptr;
+    return true; // записи нет — считать завершённым
+}
+
+// Каждый кадр: диспатчим попытки, ищем свежезаспавненные entity на
+// сентинел-слое, привязываем и переносим на целевой трансформ.
+static void ProcessPendingSpawns() {
+    if (g_pendingSpawns.empty()) return;
+
+    // не более 30 отправок за кадр, чтобы не заспамить консоль команд
+    int dispatched = 0;
+    for (auto& p : g_pendingSpawns) {
+        if (p.dispatched) continue;
+        DispatchSpawnAttempt(p);
+        if (++dispatched >= 30) break;
+    }
+
+    try {
+        uint32_t count = 0;
+        std::vector<EntityStruct*> ents;
+        GetActiveEntities(count, ents, nullptr, nullptr);
+        for (auto* e : ents) {
+            if (!e) continue;
+            const Vec3& ep = e->transformation.position;
+            if (fabsf(ep.y - 2800.f) > 4.f) continue; // не сентинел-слой
+            for (auto it = g_pendingSpawns.begin(); it != g_pendingSpawns.end(); ++it) {
+                if (fabsf(ep.x - it->sentinel.x) < 4.f && fabsf(ep.z - it->sentinel.z) < 4.f) {
+                    printf("WorldEditor: bound '%s' (channel %d)\n", it->def.c_str(), it->attempt);
+                    BindEntityByGuid(it->guid, e, it->name);
+                    SafeSetPos(e, it->target); // настоящий трансформ через fSetPos
+                    g_pendingSpawns.erase(it);
+                    break;
+                }
+            }
+        }
+    }
+    catch (...) {
+        printf("WorldEditor: exception scanning entity registry\n");
+    }
+
+    for (auto it = g_pendingSpawns.begin(); it != g_pendingSpawns.end();) {
+        if (it->dispatched && IsGuidBound(it->guid)) { // нативный канал уже привязал
+            it = g_pendingSpawns.erase(it);
+            continue;
+        }
+        if (it->dispatched && --it->framesLeft <= 0) {
+            if (++it->attempt <= 2) {
+                it->dispatched = false; // следующый канал отправится на след. кадре
+                ++it;
+            }
+            else {
+                printf("WorldEditor: spawn FAILED on all channels for '%s'\n", it->def.c_str());
+                char msg[192];
+                snprintf(msg, sizeof(msg), "Spawn failed (all channels): %s", it->def.c_str());
+                UpdateStatusBar(msg, ImVec4(1.f, 0.2f, 0.2f, 1.f));
+                it = g_pendingSpawns.erase(it);
+            }
+        }
+        else ++it;
+    }
+}
+// ============================================================================
 
 ////////////=========== HELPS ============////////////
 Vec3 normalized(Vec3 v) {
@@ -335,23 +570,45 @@ void WorldEditor::DrawRayCastInfo() {
 }
 
 void WorldEditor::SpawnEntity(GameCamera* cameraPtr, const char* def, bool isProp, float distance = 0.6f, const char* mobName = nullptr) {
+    if (!def || def[0] == '\0') {
+        UpdateStatusBar("Spawn failed: empty def", ImVec4(1.f, 0.2f, 0.2f, 1.f));
+        return;
+    }
+
     Transform CameraTrans;
     if (cameraPtr) {
-        Vec3 dir = GetCameraDir(cameraPtr);
-
+        Vec3 dir = normalized(GetCameraDir(cameraPtr)); // без нормализации distance не имеет смысла
         CameraTrans.position.x = cameraPtr->position.x + dir.x * distance;
         CameraTrans.position.y = cameraPtr->position.y + dir.y * distance;
         CameraTrans.position.z = cameraPtr->position.z + dir.z * distance;
     }
 
-    EntityStruct* ent = ::SpawnEntity(def, mobName, CameraTrans);
-    selectedEntities.clear();
-    selectedEntities.push_back(ent);
-    if (isProp) {
-        //todo: add to proplist
+    MapObject obj;
+    obj.name = (mobName && mobName[0]) ? mobName : def;
+    obj.def = def;
+    obj.entityClass = isProp ? "PropInstance" : def;
+    obj.guid = GenerateGuid();
+    obj.isProp = isProp;
+    obj.position[0] = CameraTrans.position.x;
+    obj.position[1] = CameraTrans.position.y;
+    obj.position[2] = CameraTrans.position.z;
+
+    for (auto& o : mapObjects) o.selected = false;
+    obj.selected = true;
+
+    std::string guid = obj.guid;
+    std::string defStr = obj.def;
+
+    // объект кладём в список ДО запуска спавна — привязка ищет его по guid
+    mapObjects.push_back(std::move(obj));
+
+    if (!isProp) {
+        // спавн через серверный lua — единственный стабильный путь в рантайме
+        if (QueueLuaSpawn(guid, defStr, CameraTrans))
+            UpdateStatusBar("Entity spawn queued (lua)", ImVec4(0.2f, 1.f, 0.2f, 1.f));
     }
     else {
-        //todo: add to defaultlist
+        UpdateStatusBar("Prop record added (props can't be spawned live)", ImVec4(0.2f, 1.f, 0.2f, 1.f));
     }
 }
 
@@ -405,6 +662,7 @@ bool WorldEditor::DoRayCastFromCamera(TraceLineResult* result) {
             return false;
         }
     }
+    return false; // нет камеры
 }
 
 // Умножение кватернионов (q1 * q2)
@@ -482,6 +740,238 @@ static Vec3 RotateByMatrix(const float* m, Vec3 v) {
     };
 }
 
+////////////=========== MXML (формат оригинальной игры) ============////////////
+// PosHex/YPRHex/ScaleHex — это битовое представление IEEE-754 float,
+// напечатанное как %x (ведущие нули отброшены: "0" = 0.0f, "80000000" = -0.0f).
+// YPR — yaw/pitch/roll в ГРАДУСАХ, ось Y — вверх.
+
+static std::string FloatToHex(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%x", bits);
+    return buf;
+}
+
+static float HexToFloat(const std::string& s) {
+    uint32_t bits = (uint32_t)strtoul(s.c_str(), nullptr, 16);
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// "4354e722 4244b662 c1caaf26" -> 3 float'а. Возвращает число распарсенных.
+static int HexTripleToFloats(const std::string& s, float* out) {
+    std::istringstream ss(s);
+    std::string word;
+    int n = 0;
+    while (n < 3 && (ss >> word)) out[n++] = HexToFloat(word);
+    return n;
+}
+
+static std::string FloatsToHexTriple(const float* v) {
+    return FloatToHex(v[0]) + " " + FloatToHex(v[1]) + " " + FloatToHex(v[2]);
+}
+
+static constexpr float kDeg2Rad = 3.14159265358979323846f / 180.f;
+static constexpr float kRad2Deg = 180.f / 3.14159265358979323846f;
+
+// YPR (градусы) -> кватернион. Порядок: q = Ry(yaw) * Rx(pitch) * Rz(roll)
+// (классический yaw-pitch-roll для Y-up мира).
+static Quat YPRDegToQuat(const float* ypr) {
+    float hy = ypr[0] * kDeg2Rad * 0.5f;
+    float hp = ypr[1] * kDeg2Rad * 0.5f;
+    float hr = ypr[2] * kDeg2Rad * 0.5f;
+    Quat qy = { 0.f, sinf(hy), 0.f, cosf(hy) };
+    Quat qx = { sinf(hp), 0.f, 0.f, cosf(hp) };
+    Quat qz = { 0.f, 0.f, sinf(hr), cosf(hr) };
+    return QuatNormalize(QuatMul(QuatMul(qy, qx), qz));
+}
+
+// Кватернион -> YPR (градусы). Обратная к YPRDegToQuat.
+static void QuatToYPRDeg(const Quat& qin, float* ypr) {
+    Quat q = QuatNormalize(qin);
+    // элементы матрицы R = Ry*Rx*Rz (для вектор-столбцов)
+    float m02 = 2.f * (q.x * q.z + q.w * q.y);
+    float m12 = 2.f * (q.y * q.z - q.w * q.x);
+    float m22 = 1.f - 2.f * (q.x * q.x + q.y * q.y);
+    float m10 = 2.f * (q.x * q.y + q.w * q.z);
+    float m11 = 1.f - 2.f * (q.x * q.x + q.z * q.z);
+    float m20 = 2.f * (q.x * q.z - q.w * q.y);
+    float m00 = 1.f - 2.f * (q.y * q.y + q.z * q.z);
+
+    float sp = -m12;
+    sp = std::clamp(sp, -1.f, 1.f);
+    ypr[1] = asinf(sp) * kRad2Deg;
+    if (fabsf(sp) > 0.99999f) { // gimbal lock: roll в yaw
+        ypr[0] = atan2f(-m20, m00) * kRad2Deg;
+        ypr[2] = 0.f;
+    }
+    else {
+        ypr[0] = atan2f(m02, m22) * kRad2Deg;
+        ypr[2] = atan2f(m10, m11) * kRad2Deg;
+    }
+}
+
+// GUID в формате файлов игры: "0014AB63-933D-E446-B057-5337D34F7357"
+static std::string GenerateGuid() {
+    static std::mt19937 rng{ std::random_device{}() };
+    std::uniform_int_distribution<uint32_t> dist(0, 15);
+    const char* hex = "0123456789ABCDEF";
+    const char* pattern = "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX";
+    std::string out;
+    for (const char* p = pattern; *p; ++p)
+        out += (*p == 'X') ? hex[dist(rng)] : *p;
+    return out;
+}
+
+static std::string XmlEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&':  out += "&amp;";  break;
+        case '<':  out += "&lt;";   break;
+        case '>':  out += "&gt;";   break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default:   out += c;        break;
+        }
+    }
+    return out;
+}
+
+static std::string XmlUnescape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; continue; }
+            if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; continue; }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+using AttrList = std::vector<std::pair<std::string, std::string>>;
+
+static const std::string* FindAttr(const AttrList& attrs, const char* key) {
+    for (auto& kv : attrs)
+        if (kv.first == key) return &kv.second;
+    return nullptr;
+}
+
+static void SetAttr(AttrList& attrs, const char* key, const std::string& val) {
+    for (auto& kv : attrs)
+        if (kv.first == key) { kv.second = val; return; }
+    attrs.emplace_back(key, val);
+}
+
+static void RemoveAttr(AttrList& attrs, const char* key) {
+    attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+        [key](const std::pair<std::string, std::string>& kv) { return kv.first == key; }),
+        attrs.end());
+}
+
+// Простейший парсер: вытаскивает элементы <tagName attr="val" ... /> из текста.
+// Формат mxml у игры плоский (одна нода = один объект), полноценный XML не нужен.
+static std::vector<AttrList> ParseMxmlElements(const std::string& content, const char* tagName) {
+    std::vector<AttrList> result;
+    const std::string open = std::string("<") + tagName;
+    size_t pos = 0;
+    while ((pos = content.find(open, pos)) != std::string::npos) {
+        // после имени тега должен идти пробельный символ (не props_container и т.п.)
+        size_t p = pos + open.size();
+        if (p >= content.size() || !isspace((unsigned char)content[p])) { pos = p; continue; }
+        size_t end = content.find('>', p);
+        if (end == std::string::npos) break;
+
+        AttrList attrs;
+        while (p < end) {
+            while (p < end && (isspace((unsigned char)content[p]) || content[p] == '/')) ++p;
+            if (p >= end) break;
+            size_t eq = content.find('=', p);
+            if (eq == std::string::npos || eq > end) break;
+            std::string key = content.substr(p, eq - p);
+            // обрезаем пробелы
+            while (!key.empty() && isspace((unsigned char)key.back())) key.pop_back();
+            size_t q1 = content.find('"', eq);
+            if (q1 == std::string::npos || q1 > end) break;
+            size_t q2 = content.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            attrs.emplace_back(key, XmlUnescape(content.substr(q1 + 1, q2 - q1 - 1)));
+            p = q2 + 1;
+            if (q2 > end) end = content.find('>', q2); // значение содержало '>' — двигаем конец тега
+        }
+        result.push_back(std::move(attrs));
+        pos = end + 1;
+    }
+    return result;
+}
+
+// Обновляет Pos/YPR/Scale-атрибуты объекта из его актуального трансформа
+static void WriteTransformAttrs(MapObject& obj) {
+    float pos[3] = { obj.position[0], obj.position[1], obj.position[2] };
+    float ypr[3] = { obj.rotation[0], obj.rotation[1], obj.rotation[2] };
+    float scl[3] = { obj.scale[0], obj.scale[1], obj.scale[2] };
+    if (obj.entity) {
+        const Transform& t = obj.entity->transformation;
+        pos[0] = t.position.x; pos[1] = t.position.y; pos[2] = t.position.z;
+        QuatToYPRDeg(t.rotation, ypr);
+        scl[0] = t.scale.x; scl[1] = t.scale.y; scl[2] = t.scale.z;
+    }
+    SetAttr(obj.attrs, "PosHex", FloatsToHexTriple(pos));
+    SetAttr(obj.attrs, "YPRHex", FloatsToHexTriple(ypr));
+    const bool unitScale = fabsf(scl[0] - 1.f) < 1e-4f &&
+                           fabsf(scl[1] - 1.f) < 1e-4f &&
+                           fabsf(scl[2] - 1.f) < 1e-4f;
+    if (unitScale) RemoveAttr(obj.attrs, "ScaleHex");
+    else           SetAttr(obj.attrs, "ScaleHex", FloatsToHexTriple(scl));
+}
+
+// Читает трансформ объекта из атрибутов (после парсинга файла)
+static void ReadTransformAttrs(MapObject& obj) {
+    if (const std::string* v = FindAttr(obj.attrs, "PosHex")) HexTripleToFloats(*v, obj.position);
+    if (const std::string* v = FindAttr(obj.attrs, "YPRHex")) HexTripleToFloats(*v, obj.rotation);
+    obj.scale[0] = obj.scale[1] = obj.scale[2] = 1.f;
+    if (const std::string* v = FindAttr(obj.attrs, "ScaleHex")) HexTripleToFloats(*v, obj.scale);
+}
+
+// Атрибуты нового Entity-объекта (порядок как в файлах игры)
+static void InitDefaultEntityAttrs(MapObject& obj) {
+    obj.attrs.clear();
+    SetAttr(obj.attrs, "Guid", obj.guid);
+    if (!obj.name.empty()) SetAttr(obj.attrs, "Name", obj.name);
+    SetAttr(obj.attrs, "Def", obj.def);
+    SetAttr(obj.attrs, "Model", "@");
+    SetAttr(obj.attrs, "Skin", obj.skin.empty() ? "default" : obj.skin);
+    SetAttr(obj.attrs, "dust", "true");
+    SetAttr(obj.attrs, "disableOccludee", "false");
+    SetAttr(obj.attrs, "fadeGroup", "Unknown");
+    SetAttr(obj.attrs, "collision", obj.physics ? "true" : "false");
+    SetAttr(obj.attrs, "hideInCinematic", "false");
+    SetAttr(obj.attrs, "Relationship", "");
+    SetAttr(obj.attrs, "Activity", "NONE");
+}
+
+// Сериализация одного элемента в строку "  <Tag a="b" ... />"
+static void AppendElement(std::string& out, const char* tag, const AttrList& attrs) {
+    out += "  <";
+    out += tag;
+    for (auto& kv : attrs) {
+        out += " ";
+        out += kv.first;
+        out += "=\"";
+        out += XmlEscape(kv.second);
+        out += "\"";
+    }
+    out += " />\n";
+}
+
 struct PivotDragState {
     bool              active = false;
     Vec3              startPivot = {};
@@ -527,10 +1017,14 @@ void WorldEditor::DrawGizmo() {
     ImGui::SetNextWindowSize(mainVP->Size);
     ImGui::SetNextWindowBgAlpha(0.0f);
 
+    // NoInputs обязателен: оверлей на весь экран, без него он всегда "hovered"
+    // и io.WantCaptureMouse блокирует выделение кликом. ImGuizmo читает мышь
+    // напрямую из io и от window-инпутов не зависит.
     constexpr ImGuiWindowFlags overlayFlags = ImGuiWindowFlags_NoDecoration |
         ImGuiWindowFlags_NoBackground |
         ImGuiWindowFlags_NoBringToFrontOnFocus |
-        ImGuiWindowFlags_NoMove;
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoInputs;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -745,6 +1239,347 @@ void WorldEditor::DrawGizmo() {
 }
 
 
+////////////=========== SAVE / LOAD ============////////////
+
+static bool ReadWholeFile(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+static bool WriteWholeFile(const std::string& path, const std::string& data) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(data.data(), (std::streamsize)data.size());
+    return f.good();
+}
+
+// Диалог выбора файла. OFN_NOCHANGEDIR обязателен — игра зависит от своего cwd.
+static std::string MxmlFileDialog(HWND owner, bool save, const char* defaultName) {
+    char buf[MAX_PATH] = "";
+    if (defaultName) snprintf(buf, sizeof(buf), "%s", defaultName);
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = "Map XML (*.mxml;*.xml)\0*.mxml;*.xml\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = sizeof(buf);
+    ofn.lpstrDefExt = "mxml";
+    ofn.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT
+                                        : (OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST));
+    BOOL ok = save ? GetSaveFileNameA(&ofn) : GetOpenFileNameA(&ofn);
+    return ok ? std::string(buf) : std::string();
+}
+
+// scene.mxml: <EntityContainer> / <Entity ... />
+bool WorldEditor::SaveSceneFile(const std::string& path) {
+    std::string out = "<?xml version=\"1.0\"?>\n<EntityContainer>\n";
+    int count = 0;
+    for (auto& obj : mapObjects) {
+        if (obj.isProp) continue;
+        if (obj.guid.empty()) obj.guid = GenerateGuid();
+        if (obj.attrs.empty()) InitDefaultEntityAttrs(obj);
+        SetAttr(obj.attrs, "Guid", obj.guid);
+        if (!obj.name.empty()) SetAttr(obj.attrs, "Name", obj.name);
+        else                   RemoveAttr(obj.attrs, "Name");
+        if (!obj.def.empty())  SetAttr(obj.attrs, "Def", obj.def);
+        if (!obj.skin.empty()) SetAttr(obj.attrs, "Skin", obj.skin);
+        // collision есть не у всех классов (свет/декали) — не навязываем его,
+        // но если он был в файле или физику выключили, пишем актуальное значение
+        if (FindAttr(obj.attrs, "collision") || !obj.physics)
+            SetAttr(obj.attrs, "collision", obj.physics ? "true" : "false");
+        WriteTransformAttrs(obj);
+        AppendElement(out, "Entity", obj.attrs);
+        ++count;
+    }
+    out += "</EntityContainer>\n";
+    if (!WriteWholeFile(path, out)) {
+        UpdateStatusBar("Save failed: cannot write file", ImVec4(1.f, 0.2f, 0.2f, 1.f));
+        return false;
+    }
+    char msg[300];
+    snprintf(msg, sizeof(msg), "Saved %d entities -> %s", count, path.c_str());
+    UpdateStatusBar(msg, ImVec4(0.2f, 1.f, 0.2f, 1.f));
+    return true;
+}
+
+// props.mxml: <props_container> / <instance ... />
+bool WorldEditor::SavePropsFile(const std::string& path) {
+    std::string out = "<?xml version=\"1.0\"?>\n<props_container>\n";
+    int count = 0;
+    for (auto& obj : mapObjects) {
+        if (!obj.isProp) continue;
+        if (obj.guid.empty()) obj.guid = GenerateGuid();
+        if (obj.attrs.empty()) {
+            // новый проп, созданный в редакторе: def хранит ClassID
+            SetAttr(obj.attrs, "Guid", obj.guid);
+            SetAttr(obj.attrs, "ClassID", obj.def);
+            SetAttr(obj.attrs, "Name", obj.name);
+        }
+        SetAttr(obj.attrs, "Guid", obj.guid);
+        if (!obj.name.empty()) SetAttr(obj.attrs, "Name", obj.name);
+        WriteTransformAttrs(obj);
+        SetAttr(obj.attrs, "SkinName", obj.skin);
+        // не трогаем неизвестные значения CollisionType — только наш Disabled
+        const std::string* ct = FindAttr(obj.attrs, "CollisionType");
+        if (!obj.physics)                     SetAttr(obj.attrs, "CollisionType", "Disabled");
+        else if (ct && *ct == "Disabled")     RemoveAttr(obj.attrs, "CollisionType");
+        AppendElement(out, "instance", obj.attrs);
+        ++count;
+    }
+    out += "</props_container>\n";
+    if (!WriteWholeFile(path, out)) {
+        UpdateStatusBar("Save failed: cannot write file", ImVec4(1.f, 0.2f, 0.2f, 1.f));
+        return false;
+    }
+    char msg[300];
+    snprintf(msg, sizeof(msg), "Saved %d props -> %s", count, path.c_str());
+    UpdateStatusBar(msg, ImVec4(0.2f, 1.f, 0.2f, 1.f));
+    return true;
+}
+
+// Загружает scene.mxml или props.mxml (тип определяется по корневому тегу).
+// Entity-объекты спавнятся в мир по Def, инстансы пропов остаются в списке
+// (их нельзя заспавнить по Def) и при сохранении уходят в файл без потерь.
+bool WorldEditor::LoadMxmlFile(const std::string& path) {
+    std::string content;
+    if (!ReadWholeFile(path, content)) {
+        UpdateStatusBar("Load failed: cannot read file", ImVec4(1.f, 0.2f, 0.2f, 1.f));
+        return false;
+    }
+
+    const bool isProps = content.find("<props_container") != std::string::npos;
+    const bool isScene = content.find("<EntityContainer") != std::string::npos;
+    if (!isProps && !isScene) {
+        UpdateStatusBar("Load failed: not a scene.mxml / props.mxml", ImVec4(1.f, 0.2f, 0.2f, 1.f));
+        return false;
+    }
+
+    // выкидываем старые объекты этой категории (заспавненные — деспавним)
+    {
+        for (auto& o : mapObjects) {
+            if (o.isProp != isProps || !o.entity) continue;
+            selectedEntities.erase(std::remove(selectedEntities.begin(), selectedEntities.end(), o.entity),
+                selectedEntities.end());
+            QueueEngineRemove(o.engineName, o.entity);
+            o.entity = nullptr;
+        }
+        mapObjects.erase(std::remove_if(mapObjects.begin(), mapObjects.end(),
+            [isProps](const MapObject& o) { return o.isProp == isProps; }),
+            mapObjects.end());
+    }
+
+    auto elements = ParseMxmlElements(content, isProps ? "instance" : "Entity");
+    int total = 0;
+
+    std::vector<PendingSpawn> newPendings;
+
+    for (auto& attrs : elements) {
+        MapObject obj;
+        obj.attrs = std::move(attrs);
+        obj.isProp = isProps;
+        if (const std::string* v = FindAttr(obj.attrs, "Guid")) obj.guid = *v;
+        if (obj.guid.empty()) obj.guid = GenerateGuid();
+        if (const std::string* v = FindAttr(obj.attrs, "Name")) obj.name = *v;
+        ReadTransformAttrs(obj);
+
+        if (isProps) {
+            if (const std::string* v = FindAttr(obj.attrs, "ClassID")) obj.def = *v;
+            obj.entityClass = "PropInstance";
+            if (const std::string* v = FindAttr(obj.attrs, "SkinName")) obj.skin = *v;
+            const std::string* ct = FindAttr(obj.attrs, "CollisionType");
+            obj.physics = !(ct && *ct == "Disabled");
+            if (obj.name.empty()) obj.name = "prop_" + obj.guid.substr(0, 8);
+        }
+        else {
+            if (const std::string* v = FindAttr(obj.attrs, "Def")) obj.def = *v;
+            obj.entityClass = obj.def;
+            if (const std::string* v = FindAttr(obj.attrs, "Skin")) obj.skin = *v;
+            const std::string* col = FindAttr(obj.attrs, "collision");
+            obj.physics = !(col && *col == "false");
+            // obj.name намеренно НЕ дефолтим в def: Name пишется в файл только
+            // если он был в оригинале или объект переименовали
+
+            Transform t;
+            t.position = { obj.position[0], obj.position[1], obj.position[2] };
+            t.rotation = YPRDegToQuat(obj.rotation);
+            t.scale = { obj.scale[0], obj.scale[1], obj.scale[2] };
+            newPendings.push_back(MakePendingSpawn(obj.guid, obj.def, t));
+        }
+        ++total;
+        mapObjects.push_back(std::move(obj));
+    }
+
+    // спавн раздаёт ProcessPendingSpawns (каскад каналов, рассылка порциями)
+    for (auto& p : newPendings)
+        g_pendingSpawns.push_back(std::move(p));
+
+    if (isProps) g_propsPath = path; else g_scenePath = path;
+
+    char msg[300];
+    if (isProps)
+        snprintf(msg, sizeof(msg), "Loaded %d props from %s", total, path.c_str());
+    else
+        snprintf(msg, sizeof(msg), "Loaded %d entities from %s (spawning...)", total, path.c_str());
+    UpdateStatusBar(msg, ImVec4(0.2f, 1.f, 0.2f, 1.f));
+    return true;
+}
+
+static bool AnyObjects(bool props) {
+    for (auto& o : mapObjects) if (o.isProp == props) return true;
+    return false;
+}
+
+void WorldEditor::DoSave() {
+    bool didSomething = false;
+    if (AnyObjects(false)) {
+        std::string path = g_scenePath;
+        if (path.empty()) path = MxmlFileDialog(target, true, "scene.mxml");
+        if (!path.empty() && SaveSceneFile(path)) { g_scenePath = path; didSomething = true; }
+    }
+    if (AnyObjects(true)) {
+        std::string path = g_propsPath;
+        if (path.empty()) path = MxmlFileDialog(target, true, "props.mxml");
+        if (!path.empty() && SavePropsFile(path)) { g_propsPath = path; didSomething = true; }
+    }
+    if (!didSomething && !AnyObjects(false) && !AnyObjects(true))
+        UpdateStatusBar("Nothing to save", ImVec4(1.f, 0.8f, 0.2f, 1.f));
+}
+
+void WorldEditor::DoSaveAs() {
+    std::string path = MxmlFileDialog(target, true, "scene.mxml");
+    if (path.empty()) return;
+    if (SaveSceneFile(path)) g_scenePath = path;
+}
+
+// Сохраняет карту целиком: scene.mxml + props.mxml рядом
+void WorldEditor::DoSaveMap() {
+    std::string scenePath = MxmlFileDialog(target, true, "scene.mxml");
+    if (scenePath.empty()) return;
+    if (SaveSceneFile(scenePath)) g_scenePath = scenePath;
+    if (AnyObjects(true)) {
+        std::string propsPath = scenePath;
+        size_t slash = propsPath.find_last_of("\\/");
+        propsPath = (slash == std::string::npos) ? "props.mxml"
+            : propsPath.substr(0, slash + 1) + "props.mxml";
+        if (SavePropsFile(propsPath)) g_propsPath = propsPath;
+    }
+}
+
+void WorldEditor::DoLoad() {
+    std::string path = MxmlFileDialog(target, false, nullptr);
+    if (path.empty()) return;
+    LoadMxmlFile(path);
+    SyncHierarchyFromSelection();
+}
+
+////////////=========== ВЫДЕЛЕНИЕ: ИЕРАРХИЯ <-> МИР ============////////////
+
+void WorldEditor::SyncSelectionFromHierarchy() {
+    selectedEntities.clear();
+    for (auto& o : mapObjects)
+        if (o.selected && o.entity)
+            selectedEntities.push_back(o.entity);
+}
+
+void WorldEditor::SyncHierarchyFromSelection() {
+    for (auto& o : mapObjects)
+        o.selected = o.entity != nullptr &&
+        std::find(selectedEntities.begin(), selectedEntities.end(), o.entity) != selectedEntities.end();
+}
+
+// Удаляет выделенные объекты (или объект contextIndex, если выделения нет),
+// деспавня их из мира через главный поток игры
+void WorldEditor::DeleteSelectedObjects(int contextIndex) {
+    bool anySelected = false;
+    for (auto& o : mapObjects) if (o.selected) { anySelected = true; break; }
+
+    std::vector<MapObject> keep;
+    keep.reserve(mapObjects.size());
+    for (int i = 0; i < (int)mapObjects.size(); ++i) {
+        const bool doomed = anySelected ? mapObjects[i].selected : (i == contextIndex);
+        if (doomed) {
+            MapObject& o = mapObjects[i];
+            if (o.entity) {
+                selectedEntities.erase(std::remove(selectedEntities.begin(), selectedEntities.end(), o.entity),
+                    selectedEntities.end());
+                QueueEngineRemove(o.engineName, o.entity);
+                o.entity = nullptr;
+            }
+        }
+        else keep.push_back(std::move(mapObjects[i]));
+    }
+    mapObjects.swap(keep);
+}
+
+void WorldEditor::DuplicateSelectedObjects(int contextIndex) {
+    bool anySelected = false;
+    for (auto& o : mapObjects) if (o.selected) { anySelected = true; break; }
+
+    std::vector<MapObject> copies;
+    struct DupReq { std::string guid, def; Transform t; };
+    std::vector<DupReq> spawns;
+    for (int i = 0; i < (int)mapObjects.size(); ++i) {
+        auto& src = mapObjects[i];
+        if (!(anySelected ? src.selected : (i == contextIndex))) continue;
+        MapObject cp = src;
+        cp.name += "_copy";
+        cp.selected = false;
+        cp.guid = GenerateGuid();
+        cp.entity = nullptr;
+        if (src.entity && !cp.isProp && !cp.def.empty())
+            spawns.push_back({ cp.guid, cp.def, src.entity->transformation });
+        copies.push_back(std::move(cp));
+    }
+    // сперва кладём копии в список (привязка ищет по guid), потом спавним
+    for (auto& cp : copies) mapObjects.push_back(std::move(cp));
+    for (auto& r : spawns)
+        QueueLuaSpawn(r.guid, r.def, r.t);
+}
+
+// Hide = деспавн (трансформ кэшируется в записи), Show = респавн по def.
+// У движка не нашлось свойства видимости, поэтому честный despawn/respawn.
+void WorldEditor::SetObjectVisible(MapObject& obj, bool visible) {
+    if (visible == obj.visible) return;
+    obj.visible = visible;
+
+    if (!visible && obj.entity) {
+        // кэшируем актуальный трансформ, чтобы респавн и сохранение не потеряли его
+        const Transform& t = obj.entity->transformation;
+        obj.position[0] = t.position.x; obj.position[1] = t.position.y; obj.position[2] = t.position.z;
+        QuatToYPRDeg(t.rotation, obj.rotation);
+        obj.scale[0] = t.scale.x; obj.scale[1] = t.scale.y; obj.scale[2] = t.scale.z;
+
+        EntityStruct* e = obj.entity;
+        obj.entity = nullptr;
+        selectedEntities.erase(std::remove(selectedEntities.begin(), selectedEntities.end(), e),
+            selectedEntities.end());
+        QueueEngineRemove(obj.engineName, e);
+    }
+    else if (visible && !obj.entity && !obj.isProp && !obj.def.empty()) {
+        Transform t;
+        t.position = { obj.position[0], obj.position[1], obj.position[2] };
+        t.rotation = YPRDegToQuat(obj.rotation);
+        t.scale = { obj.scale[0], obj.scale[1], obj.scale[2] };
+        QueueLuaSpawn(obj.guid, obj.def, t);
+    }
+}
+
+// Применяет obj.physics к живой entity через свойство "collision"
+// (тот же ключ использует V2-переспавн пропов в micro.cpp)
+void WorldEditor::ApplyObjectPhysics(MapObject& obj) {
+    if (!obj.entity) return;
+    EntityStruct* e = obj.entity;
+    const bool phys = obj.physics;
+    GameLoopWork::PushFuncToMainThread([e, phys]() {
+        try { SetProperty(e, "collision", phys ? "true" : "false"); }
+        catch (...) { printf("WorldEditor: exception in SetProperty(collision)\n"); }
+        });
+}
+
 #define TOOLBAR_HEIGHT 35.0f
 
 #define NSTK_EDITOR_TITLE "Neostick Map Editor"
@@ -893,6 +1728,11 @@ void WorldEditor::DrawCreateModal() {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputText("##CDef", createDef, IM_ARRAYSIZE(createDef));
 
+        if (EditorV2Enabled) {
+            ImGui::Spacing();
+            ImGui::Checkbox("Is Prop (record only, saved to props.mxml)", &createIsProp);
+        }
+
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -900,12 +1740,10 @@ void WorldEditor::DrawCreateModal() {
         float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
 
         if (ImGui::Button("Create", ImVec2(btnW, 0))) {
-            MapObject obj;
-            obj.name = (createName[0] != '\0') ? createName : "Unnamed";
-            obj.def = createDef;
-            obj.entityClass = createDef;
-            obj.isProp = editorV2 ? createIsProp : false;
-            mapObjects.push_back(obj);
+            const char* mobName = (createName[0] != '\0') ? createName : nullptr;
+            SpawnEntity(GetCamera(), createDef,
+                EditorV2Enabled ? createIsProp : false,
+                g_spawnDistance, mobName);
 
             strncpy_s(createName, "New Object", IM_ARRAYSIZE(createName));
             createDef[0] = '\0';
@@ -920,6 +1758,42 @@ void WorldEditor::DrawCreateModal() {
             ImGui::CloseCurrentPopup();
         }
 
+        ImGui::EndPopup();
+    }
+}
+
+void WorldEditor::DrawSettingsPopup() {
+    if (!showSettingsPopup) return;
+
+    ImGui::OpenPopup("Editor Settings##modal");
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    if (ImGui::BeginPopupModal("Editor Settings##modal", &showSettingsPopup,
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+    {
+        ImGui::Text("Spawn");
+        ImGui::SliderFloat("Spawn distance", &g_spawnDistance, 1.f, 200.f, "%.0f m");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("View / Input");
+        ImGui::Checkbox("Show dev objects", &showDevObjs);
+        ImGui::Checkbox("Q/W/E/R tool hotkeys", &g_toolHotkeys);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("May conflict with free-camera WASD movement");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Text("Files");
+        ImGui::TextDisabled("scene: %s", g_scenePath.empty() ? "<not set>" : g_scenePath.c_str());
+        ImGui::TextDisabled("props: %s", g_propsPath.empty() ? "<not set>" : g_propsPath.c_str());
+
+        ImGui::Spacing();
+        if (ImGui::Button("Close", ImVec2(120, 0))) {
+            showSettingsPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
     }
 }
@@ -943,17 +1817,17 @@ void WorldEditor::DrawToolbar() {
             ImGui::Separator();
 
             //управляющие кнопки
-            if (ImGui::Button(ICON_SAVE)) { /* Save         */ }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save");
+            if (ImGui::Button(ICON_SAVE)) { DoSave(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save (to last used files)");
 
-            if (ImGui::Button(ICON_SAVEAS)) { /* Save As      */ }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save As");
+            if (ImGui::Button(ICON_SAVEAS)) { DoSaveAs(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save As... (entities -> scene.mxml)");
 
-            if (ImGui::Button(ICON_SAVEMAP)) { /* Save Scene   */ }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save Scene");
+            if (ImGui::Button(ICON_SAVEMAP)) { DoSaveMap(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save Map (scene.mxml + props.mxml)");
 
-            if (ImGui::Button(ICON_LOAD)) { /* Load Scene   */ }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Load from file");
+            if (ImGui::Button(ICON_LOAD)) { DoLoad(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Load scene.mxml / props.mxml");
 
             ImGui::Separator();
 
@@ -1087,12 +1961,20 @@ void WorldEditor::DrawToolbar() {
 
             ImGui::Separator();
 
-            if (ImGui::Button(ICON_TOOL_GROUPING " Group")) { /* grouping logic */ }
+            if (ImGui::Button(ICON_TOOL_GROUPING " Group")) {
+                static int groupCounter = 0;
+                ++groupCounter;
+                char groupName[32];
+                snprintf(groupName, sizeof(groupName), "Group %d", groupCounter);
+                bool any = false;
+                for (auto& o : mapObjects)
+                    if (o.selected) { o.group = groupName; any = true; }
+                UpdateStatusBar(any ? "Grouped selected objects" : "Nothing selected to group",
+                    any ? ImVec4(0.2f, 1.f, 0.2f, 1.f) : ImVec4(1.f, 0.8f, 0.2f, 1.f));
+            }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Group Selected");
 
             ImGui::Separator();
-
-            ImGui::TextColored(statusBarColor, statusBarText);
 
             //v2 editor
             {
@@ -1107,7 +1989,7 @@ void WorldEditor::DrawToolbar() {
                 if (cursorX > ImGui::GetCursorPosX())
                     ImGui::SetCursorPosX(cursorX);
 
-                if (ImGui::Button(ICON_SETTINGS)) { /* settings */ }
+                if (ImGui::Button(ICON_SETTINGS)) { showSettingsPopup = true; }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Settings");
 
 
@@ -1200,8 +2082,8 @@ void WorldEditor::DrawToolbar() {
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip(EditorV2Enabled ? "v2 on" : "v2 off"); // Заменил xraySelect на EditorV2Enabled для правильной привязки тултипа
             }
-            
-            ImGui::TextColored(statusBarColor, statusBarText);
+
+            ImGui::TextColored(statusBarColor, "%s", statusBarText);
 
             ImGui::EndMenuBar();
         }
@@ -1275,7 +2157,7 @@ void WorldEditor::DrawHierarchy() {
             if (obj.isDev && !showDevObjs) continue;
 
             if (searchLower[0] != '\0') {
-                std::string nameLower = obj.name;
+                std::string nameLower = obj.name + "\n" + obj.def; // ищем и по имени, и по def
                 for (auto& c : nameLower) c = (char)tolower((unsigned char)c);
                 if (nameLower.find(searchLower) == std::string::npos) continue;
             }
@@ -1284,7 +2166,7 @@ void WorldEditor::DrawHierarchy() {
 
             //у пропов меняем цвет
             bool colorPushed = false;
-            if (editorV2 && obj.isProp) {
+            if (EditorV2Enabled && obj.isProp) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.75f, 0.60f, 0.05f, 1.f));
                 ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.55f, 0.42f, 0.03f, 1.f));
                 ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.65f, 0.50f, 0.04f, 1.f));
@@ -1310,9 +2192,11 @@ void WorldEditor::DrawHierarchy() {
             }
             else {
                 std::string label;
-                if (editorV2)
+                if (EditorV2Enabled)
                     label += obj.isProp ? ICON_PROP " " : ICON_BASEENTITY " ";
-                label += obj.name;
+                // Name опционален в файле — показываем def, если имени нет
+                label += !obj.name.empty() ? obj.name
+                    : (!obj.def.empty() ? obj.def : "<unnamed>");
 
                 if (ImGui::Selectable(label.c_str(), obj.selected,
                     ImGuiSelectableFlags_AllowItemOverlap,
@@ -1321,6 +2205,7 @@ void WorldEditor::DrawHierarchy() {
                     if (!ImGui::GetIO().KeyCtrl)
                         for (auto& o : mapObjects) o.selected = false;
                     obj.selected = !obj.selected;
+                    SyncSelectionFromHierarchy(); // подсветка/гизмо в мире
                 }
             }
 
@@ -1332,26 +2217,7 @@ void WorldEditor::DrawHierarchy() {
                     applyToSelected(ctxIdx, [](MapObject& o) { o.group = "New Group"; });
                 }
                 if (ImGui::MenuItem("Duplicate")) {
-                    std::vector<MapObject> copies;
-                    bool anySelected = false;
-                    for (auto& o : mapObjects) if (o.selected) { anySelected = true; break; }
-                    if (anySelected) {
-                        for (auto& o : mapObjects) {
-                            if (o.selected) {
-                                MapObject cp = o;
-                                cp.name += "_copy";
-                                cp.selected = false;
-                                copies.push_back(cp);
-                            }
-                        }
-                    }
-                    else {
-                        MapObject cp = mapObjects[ctxIdx];
-                        cp.name += "_copy";
-                        cp.selected = false;
-                        copies.push_back(cp);
-                    }
-                    for (auto& cp : copies) mapObjects.push_back(cp);
+                    DuplicateSelectedObjects(ctxIdx);
                 }
                 if (ImGui::MenuItem("Rename")) {
                     renamingIndex = ctxIdx;
@@ -1360,24 +2226,19 @@ void WorldEditor::DrawHierarchy() {
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Toggle Physics")) {
-                    applyToSelected(ctxIdx, [](MapObject& o) { o.physics = !o.physics; });
+                    applyToSelected(ctxIdx, [this](MapObject& o) {
+                        o.physics = !o.physics;
+                        ApplyObjectPhysics(o);
+                        });
                 }
                 if (ImGui::MenuItem("Toggle Hide")) {
-                    applyToSelected(ctxIdx, [](MapObject& o) { o.visible = !o.visible; });
+                    applyToSelected(ctxIdx, [this](MapObject& o) {
+                        SetObjectVisible(o, !o.visible);
+                        });
                 }
                 ImGui::Separator();
                 if (ImGui::MenuItem(ICON_DELETE " Delete")) {
-                    bool anySelected = false;
-                    for (auto& o : mapObjects) if (o.selected) { anySelected = true; break; }
-                    if (anySelected) {
-                        mapObjects.erase(
-                            std::remove_if(mapObjects.begin(), mapObjects.end(),
-                                [](const MapObject& o) { return o.selected; }),
-                            mapObjects.end());
-                    }
-                    else {
-                        mapObjects.erase(mapObjects.begin() + ctxIdx);
-                    }
+                    DeleteSelectedObjects(ctxIdx); // деспавнит из мира и убирает из списка
                     if (colorPushed) { ImGui::PopStyleColor(3); colorPushed = false; }
                     ImGui::EndPopup();
                     ImGui::PopID();
@@ -1393,11 +2254,11 @@ void WorldEditor::DrawHierarchy() {
             const char* visIcon = obj.visible ? ICON_SHOWN : ICON_HIDDEN;
             const char* physIcon = obj.physics ? ICON_PHYSICS_ENABLED : ICON_PHYSICS_DISABLED;
 
-            if (ImGui::SmallButton(visIcon))  obj.visible = !obj.visible;
+            if (ImGui::SmallButton(visIcon))  SetObjectVisible(obj, !obj.visible);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip(obj.visible ? "Hide" : "Show");
 
             ImGui::SameLine();
-            if (ImGui::SmallButton(physIcon)) obj.physics = !obj.physics;
+            if (ImGui::SmallButton(physIcon)) { obj.physics = !obj.physics; ApplyObjectPhysics(obj); }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip(obj.physics ? "Disable Physics" : "Enable Physics");
 
@@ -1431,19 +2292,35 @@ void WorldEditor::DrawEditor() {
         ImGui::Separator();
         ImGui::Spacing();
 
+        // актуализируем кэш позиции у привязанных объектов
+        for (auto* o : sel) {
+            if (o->entity) {
+                o->position[0] = o->entity->transformation.position.x;
+                o->position[1] = o->entity->transformation.position.y;
+                o->position[2] = o->entity->transformation.position.z;
+            }
+        }
+
         //center
         float cx = 0, cy = 0, cz = 0;
-        float rx = 0, ry = 0, rz = 0;
         for (auto* o : sel) { cx += o->position[0]; cy += o->position[1]; cz += o->position[2]; }
-        for (auto* o : sel) { rx += o->rotation[0]; ry += o->rotation[1]; rz += o->rotation[2]; }
         int n = (int)sel.size();
         float center[3] = { cx / n, cy / n, cz / n };
-        float centerR[3] = { rx / n, ry / n, rz / n };
+        float prevCenter[3] = { center[0], center[1], center[2] };
 
         ImGui::Text("Transform  (centre of selection)");
-        ImGui::DragFloat3("Position##multi", center, 0.1f);
-        ImGui::DragFloat3("Rotation##multi", centerR, 0.5f);
-        ImGui::DragFloat3("Scale##multi", centerR, 0.05f);
+        if (ImGui::DragFloat3("Position##multi", center, 0.1f)) {
+            float d[3] = { center[0] - prevCenter[0], center[1] - prevCenter[1], center[2] - prevCenter[2] };
+            for (auto* o : sel) {
+                o->position[0] += d[0]; o->position[1] += d[1]; o->position[2] += d[2];
+                if (o->entity) {
+                    Transform t = o->entity->transformation;
+                    t.position = { o->position[0], o->position[1], o->position[2] };
+                    SafeSetPos(o->entity, t);
+                }
+            }
+        }
+        ImGui::TextDisabled("Rotate/Scale of a group: use the gizmo");
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -1454,12 +2331,12 @@ void WorldEditor::DrawEditor() {
 
         bool vis = allVisible;
         if (ImGui::Checkbox("Visible##multi", &vis))
-            for (auto* o : sel) o->visible = vis;
+            for (auto* o : sel) SetObjectVisible(*o, vis);
 
         ImGui::SameLine(140.f);
         bool phys = allPhysics;
         if (ImGui::Checkbox("Physics Enabled##multi", &phys))
-            for (auto* o : sel) o->physics = phys;
+            for (auto* o : sel) { o->physics = phys; ApplyObjectPhysics(*o); }
 
         ImGui::End();
         return;
@@ -1480,6 +2357,10 @@ void WorldEditor::DrawEditor() {
 
     ImGui::LabelText("Def", "%s", obj->def.c_str());
     ImGui::LabelText("EntityClass", "%s", obj->entityClass.c_str());
+    if (!obj->guid.empty())
+        ImGui::LabelText("Guid", "%s", obj->guid.c_str());
+    if (!obj->entity && !obj->isProp)
+        ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Not spawned in world (file record only)");
 
     ImGui::Spacing();
 
@@ -1490,14 +2371,45 @@ void WorldEditor::DrawEditor() {
             obj->group = grpBuf;
     }
 
+    {
+        char skinBuf[128];
+        strncpy_s(skinBuf, obj->skin.c_str(), IM_ARRAYSIZE(skinBuf));
+        if (ImGui::InputText("Skin", skinBuf, IM_ARRAYSIZE(skinBuf)))
+            obj->skin = skinBuf;
+    }
+
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
     ImGui::Text("Transform");
-    ImGui::DragFloat3("Position", obj->position, 0.1f);
-    ImGui::DragFloat3("Rotation", obj->rotation, 0.5f);
-    ImGui::DragFloat3("Scale", obj->scale, 0.05f);
+    // Пока пользователь не крутит поля — показываем живой трансформ entity.
+    // Во время редактирования кэш не перетираем, иначе Euler-поля "прыгают"
+    // из-за неоднозначности разложения кватерниона.
+    static bool transformEditActive = false;
+    if (obj->entity && !transformEditActive) {
+        const Transform& t = obj->entity->transformation;
+        obj->position[0] = t.position.x; obj->position[1] = t.position.y; obj->position[2] = t.position.z;
+        QuatToYPRDeg(t.rotation, obj->rotation);
+        obj->scale[0] = t.scale.x; obj->scale[1] = t.scale.y; obj->scale[2] = t.scale.z;
+    }
+
+    bool trChanged = false;
+    trChanged |= ImGui::DragFloat3("Position", obj->position, 0.1f);
+    bool anyActive = ImGui::IsItemActive();
+    trChanged |= ImGui::DragFloat3("Rotation", obj->rotation, 0.5f);
+    anyActive |= ImGui::IsItemActive();
+    trChanged |= ImGui::DragFloat3("Scale", obj->scale, 0.05f);
+    anyActive |= ImGui::IsItemActive();
+    transformEditActive = anyActive;
+
+    if (trChanged && obj->entity) {
+        Transform t = obj->entity->transformation;
+        t.position = { obj->position[0], obj->position[1], obj->position[2] };
+        t.rotation = YPRDegToQuat(obj->rotation);
+        t.scale = { obj->scale[0], obj->scale[1], obj->scale[2] };
+        SafeSetPos(obj->entity, t);
+    }
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -1514,11 +2426,16 @@ void WorldEditor::DrawEditor() {
     ImGui::Separator();
     ImGui::Spacing();
 
-    ImGui::Checkbox("Visible", &obj->visible);
-    ImGui::SameLine(140.f);
-    ImGui::Checkbox("Physics Enabled", &obj->physics);
+    {
+        bool vis = obj->visible;
+        if (ImGui::Checkbox("Visible", &vis))
+            SetObjectVisible(*obj, vis);
+        ImGui::SameLine(140.f);
+        if (ImGui::Checkbox("Physics Enabled", &obj->physics))
+            ApplyObjectPhysics(*obj);
+    }
 
-    if (editorV2) {
+    if (EditorV2Enabled) {
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -1553,10 +2470,13 @@ void WorldEditor::HandleEntitySelection() {
     }
 
     const bool isShiftPressed = IsButtonPressed(VK_LSHIFT) || IsButtonPressed(VK_RSHIFT);
-    if (!isShiftPressed) {
+    const bool isControlPressed = IsButtonPressed(VK_CONTROL);
+    // Ctrl = убрать из выделения, Shift = добавить, без модификаторов = заменить.
+    // Очищать список можно только когда ни Shift, ни Ctrl не зажаты — иначе
+    // Ctrl-toggle никогда не находил объект в уже очищенном списке.
+    if (!isShiftPressed && !isControlPressed) {
         selectedEntities.clear();
     }
-    const bool isControlPressed = IsButtonPressed(VK_CONTROL);
     auto it = std::find(selectedEntities.begin(), selectedEntities.end(), result.hitEntity);
 
     if (isControlPressed) {
@@ -1608,6 +2528,27 @@ void WorldEditor::HandleEntitySelection() {
         }
     }
 
+    // Регистрируем неизвестные entity в иерархии — так объект карты, выбранный
+    // кликом, можно переименовать/погруппировать и он попадёт в сохранение
+    for (EntityStruct* ent : selectedEntities) {
+        bool known = false;
+        for (auto& o : mapObjects)
+            if (o.entity == ent) { known = true; break; }
+        if (known) continue;
+
+        MapObject obj;
+        const char* defName = GetEntityDefName(ent);
+        obj.def = defName ? defName : "";
+        obj.entityClass = obj.def;
+        obj.engineName = GetEntityWorldName(ent); // для lua-деспавна; "" если не прочиталось
+        obj.name = !obj.engineName.empty() ? obj.engineName
+            : (obj.def.empty() ? "picked_entity" : obj.def);
+        obj.guid = GenerateGuid();
+        obj.entity = ent;
+        mapObjects.push_back(std::move(obj));
+    }
+
+    SyncHierarchyFromSelection();
     UpdateStatusBar("Click OK", ImVec4(0.0f, 1.0f, 0.0f, 1.0f));
 }
 
@@ -1615,12 +2556,23 @@ void WorldEditor::HandleEntitySelection() {
 void WorldEditor::InputProcessor() {
     if (GetForegroundWindow() != target) return;
 
-    if (ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive() || ImGuizmo::IsOver())
+    //хоткеи инструментов (опционально: конфликтуют с WASD свободной камеры)
+    if (g_toolHotkeys && !ImGui::GetIO().WantTextInput) {
+        if (IsButtonPressed('Q')) currentTool = EditorTool::Select;
+        else if (IsButtonPressed('W')) currentTool = EditorTool::Move;
+        else if (IsButtonPressed('E')) currentTool = EditorTool::Rotate;
+        else if (IsButtonPressed('R')) currentTool = EditorTool::Scale;
+    }
+
+    // клики по окнам редактора не должны улетать в мир
+    if (ImGui::GetIO().WantCaptureMouse ||
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) ||
+        ImGui::IsAnyItemHovered() || ImGui::IsAnyItemActive() || ImGuizmo::IsOver())
         return;
 
     if (currentTool == EditorTool::Pivot) {
         static bool rmbWasDown = false;
-        bool rmbDown = IsButtonPressed(VK_LBUTTON);
+        bool rmbDown = IsButtonPressed(VK_RBUTTON); // ПКМ, как в тултипах
         if (rmbDown && !rmbWasDown) {
             TraceLineResult result;
             if (DoRayCastFromCamera(&result)) {
@@ -1634,9 +2586,17 @@ void WorldEditor::InputProcessor() {
         return;
     }
 
-    //лкм выделение
-    if (IsButtonPressed(VK_LBUTTON) && currentTool == EditorTool::Select) {
-        HandleEntitySelection();
+    //лкм выделение. Без модификаторов — по фронту нажатия (иначе replace-режим
+    //дёргается каждый кадр). С Shift/Ctrl — непрерывно, пока кнопка зажата:
+    //так работает "покраска" выделения ведением мыши по объектам.
+    if (currentTool == EditorTool::Select) {
+        static bool lmbWasDown = false;
+        bool lmbDown = IsButtonPressed(VK_LBUTTON);
+        const bool paintMode = IsButtonPressed(VK_LSHIFT) || IsButtonPressed(VK_RSHIFT) ||
+                               IsButtonPressed(VK_CONTROL);
+        if (lmbDown && (!lmbWasDown || paintMode))
+            HandleEntitySelection();
+        lmbWasDown = lmbDown;
     }
 }
 ////////////////////////////////////////////////////////////////////////
@@ -1663,7 +2623,14 @@ void WorldEditor::DrawAndInput() {
         editor_alreadyPressed = insertIsDown;
     }
 
+    // ловим entity, заспавненные через серверный lua (работает и при скрытом UI)
+    ProcessPendingSpawns();
+
     if (editor_enabled) {
+        // спавн доехал — пересобираем выделение
+        if (g_selectionDirty.exchange(false))
+            SyncSelectionFromHierarchy();
+
         InputProcessor();
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.15f, 0.15f, 0.15f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.30f, 0.30f, 0.30f, 1.0f));
@@ -1679,6 +2646,7 @@ void WorldEditor::DrawAndInput() {
         DrawEditor();
         DrawHierarchy();
         DrawCreateModal();
+        DrawSettingsPopup();
 #ifdef BLENDER_PANEL
         DrawLeftSidebar();
 #endif

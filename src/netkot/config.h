@@ -83,13 +83,13 @@ public:
 
             //b64
             if (j.contains("publicRakKey") && j["publicRakKey"].is_string()) {
-                auto rakStr = base64::from_base64(j["publicRakKey"]);
+                auto rakStr = base64::from_base64(j["publicRakKey"].get<std::string>());
                 if (rakStr.size() == cfg.publicRakKey.size()) {
                     std::copy(rakStr.begin(), rakStr.end(), cfg.publicRakKey.begin());
                 }
             }
             if (j.contains("privateRakKey") && j["privateRakKey"].is_string()) {
-                auto rakStr = base64::from_base64(j["privateRakKey"]);
+                auto rakStr = base64::from_base64(j["privateRakKey"].get<std::string>());
                 if (rakStr.size() == cfg.privateRakKey.size()) {
                     std::copy(rakStr.begin(), rakStr.end(), cfg.privateRakKey.begin());
                 }
@@ -97,7 +97,7 @@ public:
 
             //b64
             if (j.contains("protoKey") && j["protoKey"].is_string()) {
-                auto protoStr = base64::from_base64(j["protoKey"]);
+                auto protoStr = base64::from_base64(j["protoKey"].get<std::string>());
                 if (protoStr.size() == cfg.protoKey.size()) {
                     std::copy(protoStr.begin(), protoStr.end(), cfg.protoKey.begin());
                 }

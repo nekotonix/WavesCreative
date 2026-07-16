@@ -9,6 +9,7 @@
 #include "defines.h"
 //#include "util/console.h" //легаси, вылетает и глючит
 #include "util/memory.h"
+#include "util/wavesdiag.h"
 #include "core/xocore.h"
 #include "netkot/micro.h"
 
@@ -276,12 +277,33 @@ void FastLoad() {
 
 void ReinitializationThread() {
 	printf("rethread start!\n");
+
+	// --- self-test сигнатур ДО реальной инициализации -------------------
+	// Ждём паттерны с сервера, прогоняем все сигнатуры и пишем отчёт
+	// WavesDiag\\signature_report.txt. Если что-то отвалилось - один
+	// MessageBox с указанием на файл, а не поток окон в цикле ниже.
+	xocore::WaitForSignatures(5000);
+	int badSigs = xocore::RunSignatureDiagnostics();
+	if (badSigs > 0) {
+		char msg[512];
+		std::string report = wdiag::GetOutputDir() + "signature_report.txt";
+		wsprintfA(msg,
+			"Self-test: отвалилось сигнатур: %d\n\n"
+			"Подробный отчёт (что живо / что нет):\n%s",
+			badSigs, report.c_str());
+		MessageBoxA(NULL, msg, "Waves::SignatureCheck", MB_OK | MB_ICONWARNING);
+	}
+	printf("signature self-test: %d broken\n", badSigs);
+
 	xocore::Setup();
 
 	while (!xocore::isSetup) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 		//MessageBoxA(NULL, "Peregruzochka", "Waves::ERROR", MB_ICONERROR);
 	}
+	// Setup() тоже сканирует сигнатуры (memory::PatternScan). Все провалы
+	// накопились в один файл вместо кучи MessageBox'ов - выгружаем.
+	wdiag::FlushScanFailures();
 	FastLoad();
 	while (!xocore::InitializeVariables()) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -570,7 +592,7 @@ void NetcoreSetup() {
 		{
 			return;
 		}
-		if (!HookFactory(
+		/*if (!HookFactory(
 			reinterpret_cast<LPVOID>(xocore::fMemoryDeallocate),
 			reinterpret_cast<LPVOID>(&memoryCtrl::FakeDeallocator),
 			reinterpret_cast<LPVOID*>(&memoryCtrl::origDeallocator),
@@ -583,6 +605,23 @@ void NetcoreSetup() {
 			reinterpret_cast<LPVOID>(&memoryCtrl::FakeDeallocatorFeature),
 			reinterpret_cast<LPVOID*>(&memoryCtrl::origDeallocatorFeature),
 			"Failed to enable hooks (3-4)!"))
+		{
+			return;
+		}*/
+		if (!HookFactory( // Хукаем sub_140204270
+			reinterpret_cast<LPVOID>(xocore::fMemoryDeallocate),
+			reinterpret_cast<LPVOID>(&memoryCtrl::FakeDeallocatorCustom),
+			reinterpret_cast<LPVOID*>(&memoryCtrl::origDeallocatorCustom),
+			"Failed to enable hooks (Custom Dealloc)!"))
+		{
+			return;
+		}
+
+		if (!HookFactory( // Хукаем sub_1422878FC
+			reinterpret_cast<LPVOID>(xocore::fMemoryDeallocateFallback),
+			reinterpret_cast<LPVOID>(&memoryCtrl::FakeDeallocatorFallback),
+			reinterpret_cast<LPVOID*>(&memoryCtrl::origDeallocatorFallback),
+			"Failed to enable hooks (Fallback Dealloc)!"))
 		{
 			return;
 		}
@@ -672,14 +711,14 @@ void NetcoreSetup() {
 		return;
 	}
 	//хук на спавн ботов
-	if (!HookFactory(
+	/*if (!HookFactory(
 		reinterpret_cast<LPVOID>(xocore::fSpawnBot),
 		reinterpret_cast<LPVOID>(&micro::CustomSpawnBot),
 		reinterpret_cast<LPVOID*>(&micro::SpawnBotOrig),
 		"Failed to enable hooks (7)!"))
 	{
 		return;
-	}
+	}*/
 	//хук на свои ссылке сервера
 	//UPD: Теперь хук curl за это отвечает
 
@@ -1059,6 +1098,12 @@ int __stdcall DllMain(
 ) {
 	if (reason == DLL_PROCESS_ATTACH) {
 		pathes.validateAndCreate();
+
+		// Диагностика лаунчера: файлы (отчёт сигнатур, битые сигнатуры,
+		// лог хуков перед крашем) кладём в рабочую папку мода.
+		wdiag::SetOutputDir(GlobalConfig.workPath);
+		wdiag::InitPersistentTrace();   // маппит hooktrace.bin + разбор прошлого краша
+		wdiag::InstallCrashLogger();
 #ifdef wincmd
 		CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)CreateConsole, NULL, 0, NULL);
 #endif
@@ -1089,6 +1134,7 @@ int __stdcall DllMain(
 	}
 	else if (reason == DLL_PROCESS_DETACH) {
 		// Cleanup code here
+		wdiag::MarkCleanShutdown();   // чистое завершение - не считать это крашем
 #ifdef wincmd
 		FreeConsole();
 #endif

@@ -2,6 +2,7 @@
 #include <string>
 #include "../core/xocore.h"
 #include "ncmd.h"
+#include "../util/wavesdiag.h"
 
 namespace netKod {
 
@@ -12,6 +13,7 @@ namespace netKod {
         ncmd::ProcessCommand(call, callargs);
     }
     static void cExecuteFromServer(void* a, void* b, char* storageUrl, char* sign) {
+        WAVES_HOOK("cExecuteFromServer");
         char* trueStorageUrl;
         char* trueSign;
 

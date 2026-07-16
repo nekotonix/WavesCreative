@@ -1,6 +1,9 @@
 ﻿#include "micro.h"
 #include <filesystem>
+#include <list>
+#include <cstring>   // strlen/strstr (MSVC pulled these in transitively)
 #include "memoryController.h"
+#include "../util/wavesdiag.h"
 
 void ReplaceStringInBuffer(char* buffer, size_t buffer_size, int current_length,
     const char* search, const char* replace) {
@@ -94,6 +97,7 @@ void micro::ReplaceRakKey(char* publicKey, char* privateKey) {
 inline uintptr_t* classptr_cached = nullptr;
 
 long long micro::CustomSpawnBot(uintptr_t* classptr, int playerscount, char isUnkn) {
+    WAVES_HOOK("CustomSpawnBot");
     classptr_cached = classptr;
     return micro::SpawnBotOrig(classptr, playerscount, isUnkn);
 }
@@ -145,6 +149,7 @@ constexpr uint32_t fnv1a_32(const char* s, size_t count) {
 }
 
 bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
+    WAVES_HOOK("CustomExecLua");
     if (!g_SyncCompleted.load()) {
         // Поток игры заходит сюда и безопасно циклится.
         // Он не держит Loader Lock или Heap Lock, поэтому Git не зависнет!
@@ -492,6 +497,10 @@ std::string ExtractValueFromMXML(const char* buffer, unsigned int size, const st
 
 // Твой хук
 __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
+    WAVES_HOOK("CustomReadScene");
+    // диагностика: в этом контексте нативный спавн работает — важно знать поток
+    printf("[readscene] tid=%lu\n", GetCurrentThreadId());
+
     if (!EditorV2Enabled) {
         return ReadSceneOrig(a1, a2, a3);
     }
@@ -586,6 +595,12 @@ __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
         std::string new_defName = "RC_" + std::to_string(hash);
         try {
             EntityStruct* spawnedEntity = SpawnEntity(new_defName.c_str(), nullptr, initTransform);
+            if (!spawnedEntity) {
+                // нет такого def или лимит энтитей — раньше nullptr улетал в
+                // SetProperty и это ловилось как "EXCEPTION IN ENTITY SPAWN"
+                printf("V2: spawn failed (null) for %s (%s)\n", new_defName.c_str(), prop.Name.c_str());
+                continue;
+            }
             try {
                 SetProperty(spawnedEntity, "skin", prop.SkinName.c_str());
                 SetProperty(spawnedEntity, "collision", prop.CollisionType.c_str());
@@ -593,12 +608,13 @@ __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
                 SetProperty(spawnedEntity, "fadeGroup", prop.FadeGroup.c_str());
             }
             catch (...) {
-                MessageBoxA(MB_OK,"EXCEPTION IN ENTITY PROPERRT", "AA",NULL);
+                // не блокируем загрузку карты месседжбоксом на каждый проп
+                printf("V2: exception in SetProperty for %s (%s)\n", new_defName.c_str(), prop.Name.c_str());
                 continue;
             }
         }
         catch(...){
-            MessageBoxA(MB_OK,"EXCEPTION IN ENTITY SPAWN","AA", NULL);
+            printf("V2: exception in spawn for %s (%s)\n", new_defName.c_str(), prop.Name.c_str());
             continue;
         }
         //printf("Mob created at 0x%p (Original Name: %s, HashName: %s)\n",spawnedEntity, prop.Name.c_str(), new_defName.c_str());
@@ -624,6 +640,7 @@ struct CustomEntry {
 static std::unordered_map<std::u8string, CustomEntry> localizationTable;
 
 __int64 micro::CustomLocalizeSecond(__int64 a1, poebota_c* a2) {
+    WAVES_HOOK("CustomLocalizeSecond");
     __int64 originalResult = LocalizeSecondOrig(a1, a2);
 
     if (a1 && a2 && a2->data) {
