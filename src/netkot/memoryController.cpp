@@ -1,4 +1,4 @@
-﻿#include "memoryController.h"
+#include "memoryController.h"
 #include "../util/wavesdiag.h"
 #include <algorithm>
 using std::min; using std::max;   // MSVC pulls min/max macros from <windows.h>; MinGW does not.
@@ -117,7 +117,10 @@ namespace memoryCtrl {
 
 		res->data = static_cast<char*>(malloc(filescount * MAX_PATH_LEN));
 
-		MyFreeS.push_back(reinterpret_cast<uintptr_t>(res->data));
+		{
+			std::lock_guard<std::mutex> lock(g_myFreeSMutex);
+			MyFreeS.push_back(reinterpret_cast<uintptr_t>(res->data));
+		}
 
 		if (res->data == nullptr) {
 			MessageBoxA(NULL, "FAILED ALLOC MEM\n", "dll:blyat", MB_OK);
@@ -255,7 +258,8 @@ namespace memoryCtrl {
 	}
 
 	__int64* FakeReadFile(__int64* a1, poebota* path_data, __int64 a3, unsigned int a4) {
-		WAVES_HOOK("FakeReadFile");
+		std::string _dbgName = std::string("FakeReadFile: ") + (path_data && path_data->data ? reinterpret_cast<const char*>(path_data->data) : "<null>");
+		WAVES_HOOK_NOISY(_dbgName.c_str());
 		printf("Fake read %s (%lld, %d, %lld)\n", path_data->data, a3, a4, a1);
 		char* data = reinterpret_cast<char*>(path_data->data);
 		if (strcmp(data, "gamedata/camera-animations.xml") == 0)
@@ -284,93 +288,87 @@ namespace memoryCtrl {
 		}
 		if (strstr(data, "parts_decals.xml") != nullptr) {
 			printf("Decals orig replacement\n");
-			while (!decalsReady.load()) {
-				Sleep(10);
+			// Bounded wait: NEVER hang the game forever. If decal init failed or
+			// is stuck (e.g. a mod file was locked by a leftover process), fall
+			// back to the game's original decals so everything else still loads.
+			for (int waited = 0; !decalsReady.load() && waited < 1000; ++waited) {
+				Sleep(10); // up to ~10 s total
 			}
-			//MessageBoxA(MB_OK,"Orig decals","AAA",NULL);
+			if (!decalsReady.load()) {
+				printf("Decals not ready after timeout, using original decals\n");
+				return origReadFile(a1, path_data, a3, a4);
+			}
 			try {
-				long long* res = origReadFile(a1, path_data, a3, a4);
-				char* oldData = *(char**)((char*)a1 + 224);
-				unsigned int oldSize = *(long long*)((char*)a1 + 216);
+				if (xocore::fReaderCtor && xocore::fReaderDtor) {
+					__int64 tempReader[40] = { 0 };
+					xocore::fReaderCtor(tempReader);
 
-				for (long long i = 0; i < oldSize; ++i) {
-					oldData[i] = (oldData[i] == '\0') ? ' ' : oldData[i];
-				}
-				char* timedOutData = normalize_xml(oldData, oldSize); //странный xml в нормальный
+					poebota origPathData;
+					static char origPathBuf[MAX_PATH_LEN];
+					strcpy_s(origPathBuf, MAX_PATH_LEN, data);
+					origPathData.data = reinterpret_cast<__int64*>(origPathBuf);
+					origPathData.size = strlen(origPathBuf);
 
-				std::filesystem::path configPath(decalsConfigPath);
-				auto parentDir = configPath.parent_path();
+					origReadFile(tempReader, &origPathData, a3, a4);
 
-				if (!std::filesystem::exists(parentDir)) {
-					std::filesystem::create_directories(parentDir);
-				}
+					char* oldData = *(char**)((char*)tempReader + 224);
+					unsigned int oldSize = *(long long*)((char*)tempReader + 216);
 
-				// Создаём/перезаписываем файл и записываем oldData
-				std::ofstream file(decalsConfigPath, std::ios::trunc);
-				if (file.is_open()) {
-					file << timedOutData;
-					file.close();
+					if (oldData && oldSize > 0) {
+						for (long long i = 0; i < oldSize; ++i) {
+							oldData[i] = (oldData[i] == '\0') ? ' ' : oldData[i];
+						}
+						char* timedOutData = normalize_xml(oldData, oldSize);
 
-					if (timedOutData != nullptr)
-						free(timedOutData);
-				}
-				else {
-					// Обработка ошибки открытия файла
-					printf("File creation failed\n");
-					MessageBoxA(NULL, "File creation failed", "Error", MB_OK);
-					if (timedOutData != nullptr)
-						free(timedOutData);
-					return res; // Прерываем выполнение если файл не создан
-				}
+						std::filesystem::path configPath(decalsConfigPath);
+						auto parentDir = configPath.parent_path();
+						if (!std::filesystem::exists(parentDir)) {
+							std::filesystem::create_directories(parentDir);
+						}
 
-				// Читаем файл для обработки
-				std::ifstream inFile(decalsConfigPath);
-				if (!inFile.is_open()) {
-					printf("Can't open new decal file\n");
-					MessageBoxA(NULL, "Can't open created file", "Error", MB_OK);
-					return res;
-				}
+						std::ofstream file(decalsConfigPath, std::ios::trunc);
+						if (file.is_open()) {
+							file << (timedOutData ? timedOutData : "");
+							file.close();
+						}
+						if (timedOutData) free(timedOutData);
 
-				std::vector<std::string> lines;
-				std::string line;
-				while (std::getline(inFile, line)) {
-					lines.push_back(line);
-				}
-				inFile.close();
-				// Добавляем новые данные
-				int insertPosition = max(0, static_cast<int>(lines.size()) - 5);
-				lines.insert(lines.begin() + insertPosition, decalsXmlAddon.begin(), decalsXmlAddon.end());
+						std::ifstream inFile(decalsConfigPath);
+						if (inFile.is_open()) {
+							std::vector<std::string> lines;
+							std::string line;
+							while (std::getline(inFile, line)) {
+								lines.push_back(line);
+							}
+							inFile.close();
 
-				// Перезаписываем файл с новыми данными
-				std::ofstream outFile(decalsConfigPath, std::ios::trunc);
-				for (size_t i = 0; i < lines.size(); ++i) {
-					outFile << lines[i];
-					if (i != lines.size() - 1) {
-						outFile << std::endl;
+							int insertPosition = max(0, static_cast<int>(lines.size()) - 5);
+							lines.insert(lines.begin() + insertPosition, decalsXmlAddon.begin(), decalsXmlAddon.end());
+
+							std::ofstream outFile(decalsConfigPath, std::ios::trunc);
+							for (size_t i = 0; i < lines.size(); ++i) {
+								outFile << lines[i];
+								if (i != lines.size() - 1) {
+									outFile << std::endl;
+								}
+							}
+							outFile.close();
+						}
 					}
+					xocore::fReaderDtor(tempReader);
 				}
-				outFile.close();
 
-				if (decalsConfigPath.length() >= MAX_PATH_LEN) {
-					printf("Decal config len > MAX_PATH_LEN!!\n");
-				}
-				else {
+				if (std::filesystem::exists(decalsConfigPath) && std::filesystem::file_size(decalsConfigPath) > 0) {
 					static char buffer[MAX_PATH_LEN];
 					strcpy_s(buffer, MAX_PATH_LEN, decalsConfigPath.c_str());
 					path_data->data = reinterpret_cast<__int64*>(buffer);
 				}
-				
-				//debugbreak() fix. (Создаём утечку памяти)
-				//*(uint32_t*)(a1 + 216) = 0;
-				//*(uint64_t*)(a1 + 232) = *(uint64_t*)(a1 + 224);
 			}
 			catch (const std::exception& e) {
-				printf("Failed to patch decals");
-				MessageBoxA(NULL, e.what(), "Failed to patch decals\n", MB_OK);
+				printf("Failed to patch decals: %s\n", e.what());
 			}
 			catch (...) {
 				printf("Failed to patch decals (non-std)\n");
-				MessageBoxA(NULL, "Failed to patch decals", "ERROR", MB_OK);
 			}
 			printf("Decals: Done\n");
 		}
@@ -430,7 +428,8 @@ namespace memoryCtrl {
 	}
 
 	__int64* FakeFileList(poebotaRes* result, poebota* input, int limit) {
-		WAVES_HOOK("FakeFileList");
+		std::string _dbgName = std::string("FakeFileList: ") + (input && input->data ? (char*)&(input->data[0]) : "<null>");
+		WAVES_HOOK(_dbgName.c_str());
 		static char buffer[MAX_PATH_LEN]; // game limit is 268
 		sprintf_s(buffer, sizeof(buffer), "%s", (char*)&(input->data[0]));
 		printf("FakeFileList: %s\n", buffer);
@@ -480,25 +479,31 @@ namespace memoryCtrl {
 		return origDeallocatorFeature(block);
 	}*/
 	char __fastcall FakeDeallocatorCustom(unsigned __int64 block) {
-		WAVES_HOOK("FakeDeallocatorCustom");
-		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
-		if (it != MyFreeS.end()) {
-			// Если блок наш, возвращаем 1 (успех).
-			// Это скажет движку: "блок успешно удален", и он не пойдет вызывать HeapFree.
-			return 1;
+		WAVES_HOOK_NOISY("FakeDeallocatorCustom");
+		{
+			std::lock_guard<std::mutex> lock(g_myFreeSMutex);
+			auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
+			if (it != MyFreeS.end()) {
+				// Если блок наш, возвращаем 1 (успех).
+				// Это скажет движку: "блок успешно удален", и он не пойдет вызывать HeapFree.
+				return 1;
+			}
 		}
 		return origDeallocatorCustom(block);
 	}
 
 	// 2. Хук запасного аллокатора (sub_1422878FC)
 	void __fastcall FakeDeallocatorFallback(__int64 block) {
-		WAVES_HOOK("FakeDeallocatorFallback");
-		auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
-		if (it != MyFreeS.end()) {
-			// Очищаем так, как ты это делал раньше в FakeDeallocatorFeature
-			free(reinterpret_cast<void*>(block));
-			MyFreeS.erase(it);
-			return;
+		WAVES_HOOK_NOISY("FakeDeallocatorFallback");
+		{
+			std::lock_guard<std::mutex> lock(g_myFreeSMutex);
+			auto it = std::find(MyFreeS.begin(), MyFreeS.end(), block);
+			if (it != MyFreeS.end()) {
+				// Очищаем так, как ты это делал раньше в FakeDeallocatorFeature
+				free(reinterpret_cast<void*>(block));
+				MyFreeS.erase(it);
+				return;
+			}
 		}
 		origDeallocatorFallback(block);
 	}
@@ -515,7 +520,7 @@ namespace memoryCtrl {
 
 #pragma region routeFiles
 	__int64* FakeFileData(poebota* path_data, __int64* optional_buffer) {
-		WAVES_HOOK("FakeFileData");
+		WAVES_HOOK_NOISY("FakeFileData");
 		//можно использовать для пероенаправления путей. например распаковать игру в C:/mods/ucross/ и загружаться оттуда, эта функция хавает пути типа C:/
 		//utils::FakeLog(NULL, NULL, NULL, "requested bb (%d): %s",path_data->size, path_data->data);
 		//ориг
@@ -624,6 +629,12 @@ namespace memoryCtrl {
 	}
 
 	void ProcessPngFilesThread() {
+		// Backstop: whatever happens below (exception, early return, a locked
+		// file), mark decals "ready" on scope exit so FakeReadFile()'s wait on
+		// parts_decals.xml can never hang the game. Worst case = no custom
+		// decals this session, but the rest of the mods still load.
+		struct DecalsReadyGuard { ~DecalsReadyGuard() { decalsReady = true; } } _decalsReadyGuard;
+		try {
 		//MessageBoxA(MB_OK, "Process thread", "AAA", NULL);
 		fs::path input_dir(decalsPath);
 		fs::path output_dir(decalsCachePath);
@@ -737,6 +748,13 @@ namespace memoryCtrl {
 		else {
 			printf("No files need conversion\n");
 		}
+		}
+		catch (const std::exception& e) {
+			printf("ProcessPngFilesThread failed: %s\n", e.what());
+		}
+		catch (...) {
+			printf("ProcessPngFilesThread failed (non-std)\n");
+		}
 	}
 
 	void ProcessPngFiles(std::vector<std::pair<std::string, std::string>> files_to_convert, fs::path hash_cache_path, json hash_cache) {
@@ -799,8 +817,11 @@ bool EndsWith(const char* str, const char* suffix)
 }
 
 __int64* memoryCtrl::FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int a4) {
-	WAVES_HOOK("FakeReadAsset");
-	printf("Read asset: %s %d %d\n", a2->data,a3,a4);
+	std::string _dbgName = std::string("FakeReadAsset: ") + (a2 && a2->data ? a2->data : "<null>");
+	WAVES_HOOK_NOISY(_dbgName.c_str());
+	if (!a2 || !a2->data) {
+		return origReadAsset(a1, a2, a3, a4);
+	}
 
 	std::string targetPath = "";
 
@@ -818,43 +839,19 @@ __int64* memoryCtrl::FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int 
 			targetPath = fullPath;
 		}
 	}
-	else if (EndsWith(a2->data, ".anim")) {
-		__debugbreak();
-	}
 	else if (strncmp(a2->data, "ui/textures/login/logo", 22) == 0) {
-		if (EndsWith(a2->data, "tfh")) targetPath = temporalImagePathTfh;
-		else if (EndsWith(a2->data, "tfd")) targetPath = temporalImagePathTfd;
+		if (EndsWith(a2->data, "tfh") && std::filesystem::exists(temporalImagePathTfh)) targetPath = temporalImagePathTfh;
+		else if (EndsWith(a2->data, "tfd") && std::filesystem::exists(temporalImagePathTfd)) targetPath = temporalImagePathTfd;
 	}
 #ifdef DONT_WRITE_TEMP
-	else if (strstr(a2->data, "login") == 0) {
-		if (EndsWith(a2->data, "tfh")) targetPath = temporalImagePathTfh;
-		else if (EndsWith(a2->data, "tfd")) targetPath = temporalImagePathTfd;
+	else if (strstr(a2->data, "login") != nullptr) {
+		if (EndsWith(a2->data, "tfh") && std::filesystem::exists(temporalImagePathTfh)) targetPath = temporalImagePathTfh;
+		else if (EndsWith(a2->data, "tfd") && std::filesystem::exists(temporalImagePathTfd)) targetPath = temporalImagePathTfd;
 	}
 #endif
-	/*else if (strncmp(a2->data, "_invisible/", 11) == 0) {
-		if (strncmp(a2->data, "_invisible/texture_", 19) == 0) {
-			if (EndsWith(a2->data, "tfh")) {
-				targetPath = invisibleImagePathTfh;
-				printf("Routing %s to %s\n", a2->data, invisibleImagePathTfh.c_str());
-			}
-			else if (EndsWith(a2->data, "tfd")) {
-				targetPath = invisibleImagePathTfd;
-				printf("Routing %s to %s\n", a2->data, invisibleImagePathTfd.c_str());
-			}
-		}
-		else if (EndsWith(a2->data, ".mdf")) {
-			targetPath = invisibleMdfPath;
-			printf("Routing %s to %s\n", a2->data, invisibleMdfPath.c_str());
-		}
-		else {
-			// Если начинается на _invisible/, но не подходит под условия выше, 
-			// решаем, что делать (обычно тоже убираем префикс или оставляем как есть)
-			targetPath = a2->data + 11;
-		}
-	}*/
 
 	if (!targetPath.empty()) {
-		hyestr_noconst* pbt = (hyestr_noconst*)malloc(sizeof(hyestr_noconst));
+		hyestr_noconst* pbt = (hyestr_noconst*)calloc(1, sizeof(hyestr_noconst));
 		if (pbt != nullptr) {
 			size_t len = targetPath.length();
 			pbt->data = (char*)malloc(len + 1);
@@ -863,8 +860,11 @@ __int64* memoryCtrl::FakeReadAsset(__int64* a1, hyestr_noconst* a2, int a3, int 
 				strcpy_s(pbt->data, len + 1, targetPath.c_str());
 				pbt->length = (uint32_t)len;
 
-				MyFreeS.push_back(reinterpret_cast<uintptr_t>(pbt->data));
-				MyFreeS.push_back(reinterpret_cast<uintptr_t>(pbt));
+				{
+					std::lock_guard<std::mutex> lock(g_myFreeSMutex);
+					MyFreeS.push_back(reinterpret_cast<uintptr_t>(pbt->data));
+					MyFreeS.push_back(reinterpret_cast<uintptr_t>(pbt));
+				}
 
 				return origReadAsset(a1, pbt, a3, a4);
 			}

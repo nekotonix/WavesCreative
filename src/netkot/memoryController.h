@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <Windows.h>
 #include <cstdint>
 #include <cstring>
@@ -57,6 +57,7 @@ namespace memoryCtrl {
 	inline std::string invisibleImagePathTfd;
 	inline std::string invisibleMdfPath;
 
+	inline std::mutex g_myFreeSMutex;
 	inline std::vector<uintptr_t> MyFreeS;
 
 	__int64* FakeFileData(poebota* path_data, __int64* optional_buffer);

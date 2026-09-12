@@ -1,4 +1,4 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <cstdint>
@@ -186,6 +186,41 @@ bool RunGitCommand(const std::string& args, const std::string& workingDir) {
 	return false;
 }
 
+// Как RunGitCommand, но захватывает stdout+stderr git в outText.
+int RunGitCapture(const std::string& args, const std::string& workingDir, std::string& outText) {
+	SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+	HANDLE rd = nullptr, wr = nullptr;
+	if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+	SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+	STARTUPINFOA si = { sizeof(STARTUPINFOA) };
+	si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+	si.wShowWindow = SW_HIDE;
+	si.hStdOutput = wr;
+	si.hStdError = wr;
+	si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+	PROCESS_INFORMATION pi = {};
+	std::string cmdStr = "git " + args;
+	std::vector<char> cmdBuf(cmdStr.begin(), cmdStr.end());
+	cmdBuf.push_back('\0');
+
+	if (!CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, workingDir.c_str(), &si, &pi)) {
+		CloseHandle(rd); CloseHandle(wr);
+		return -1;
+	}
+	CloseHandle(wr); // закрываем свой конец записи, иначе ReadFile не завершится
+
+	char tmp[512]; DWORD got = 0;
+	while (ReadFile(rd, tmp, sizeof(tmp) - 1, &got, nullptr) && got > 0)
+		outText.append(tmp, got);
+
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+	return static_cast<int>(code);
+}
+
 void SyncMods() {
 	if (GlobalConfig.disableModsPull) {
 		std::cout << "Git disabled. Skipping..." << std::endl;
@@ -193,8 +228,8 @@ void SyncMods() {
 	}
 
 	if (!IsGitInstalled()) {
-		MessageBoxA(NULL, "Git is not installed! Download: https://git-scm.com\nOr add to config:\n\t\"disableModsPull\": true", "Git Missing", MB_OK | MB_ICONERROR);
-		abort();
+		std::cout << "Git is not installed. Skipping mods pull..." << std::endl;
+		return;
 	}
 
 	std::string repoUrl = "https://git.nekotonix.cc/MICROCROSS/creative-mods.git";
@@ -203,7 +238,26 @@ void SyncMods() {
 
 	if (fs::exists(gitPath)) {
 		std::cout << "Repo found. git pull..." << std::endl;
-		RunGitCommand("pull origin main", workPath.string());
+		std::string out;
+		int code = RunGitCapture("pull origin main", workPath.string(), out);
+		std::cout << out << std::endl;
+
+		bool conflict = out.find("CONFLICT") != std::string::npos
+			|| out.find("Aborting") != std::string::npos
+			|| out.find("local changes") != std::string::npos
+			|| out.find("would be overwritten") != std::string::npos;
+
+		if (conflict) {
+			wdiag::ShowToast(
+				"Mods update conflict (git pull).\n"
+				"Local changes in the mods folder block the update - "
+				"revert them, otherwise mods are outdated.", 12, 0xE04030);
+		}
+		else if (code != 0 || out.find("error:") != std::string::npos || out.find("fatal:") != std::string::npos) {
+			wdiag::ShowToast(
+				"Failed to update mods (git pull).\n"
+				"Possibly no network. Mods may be outdated.", 10, 0xE0A020);
+		}
 	}
 	else {
 		std::cout << "Initializing repo..." << std::endl;
@@ -288,8 +342,8 @@ void ReinitializationThread() {
 		char msg[512];
 		std::string report = wdiag::GetOutputDir() + "signature_report.txt";
 		wsprintfA(msg,
-			"Self-test: отвалилось сигнатур: %d\n\n"
-			"Подробный отчёт (что живо / что нет):\n%s",
+			"Self-test: %d broken signature(s).\n\n"
+			"Full report (alive / dead):\n%s",
 			badSigs, report.c_str());
 		MessageBoxA(NULL, msg, "Waves::SignatureCheck", MB_OK | MB_ICONWARNING);
 	}
@@ -394,81 +448,14 @@ void SpawnNetScrap() {
 	//xocore::ResumeThreads();
 }
 
-LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
-{
-	if (pExceptionInfo->ExceptionRecord->ExceptionCode == 2147483651) //int3
-	{
-#ifdef _M_IX86
-		pExceptionInfo->ContextRecord->Eip += 1;
-#elif _M_X64
-		pExceptionInfo->ContextRecord->Rip += 1;
-#endif
 
-		return EXCEPTION_CONTINUE_EXECUTION;
-	}
-
-	// Логирование информации об исключении
-	if (pExceptionInfo->ExceptionRecord->ExceptionCode == 1080890248) {
-		printf("Wait time (ex)\n");
-		return EXCEPTION_CONTINUE_EXECUTION;
-	}
-	std::stringstream strst;
-	strst << "SEH Exception caught: Code=" << pExceptionInfo->ExceptionRecord->ExceptionCode;
-	printf("%s\n",strst.str().c_str());
-
-	if (pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
-		pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_IN_PAGE_ERROR)
-	{
-		return EXCEPTION_CONTINUE_EXECUTION; // Пусть обрабатывает система
-	}
-
-	return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-// В DllMain или в начале инициализации
-void InstallExceptionHandlers()
-{
-	AddVectoredExceptionHandler(1, VectoredExceptionHandler);
-	SetUnhandledExceptionFilter([](LPEXCEPTION_POINTERS pExInfo) -> LONG {
-		std::stringstream strst;
-		strst << "Unhandled exception: Code=" << pExInfo->ExceptionRecord->ExceptionCode;
-		printf("%s\n",strst.str().c_str());
-		return EXCEPTION_EXECUTE_HANDLER;
-		});
-}
 
 xocore::tGpuFeatureLevel* ftr_orig = nullptr;
 
 void PauseHostThreads(bool pause) {
-	if (pause == true) {
-	printf("pausing crossout threads..\n");
-	}
-	else {
-	printf("resuming crossout threads..\n");
-
-	}
-	DWORD currentProcessId = GetCurrentProcessId();
-	DWORD currentThreadId = GetCurrentThreadId(); // Исключаем тот поток, в котором сейчас находимся
-	HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-
-	if (hSnapshot != INVALID_HANDLE_VALUE) {
-		THREADENTRY32 te;
-		te.dwSize = sizeof(THREADENTRY32);
-
-		if (Thread32First(hSnapshot, &te)) {
-			do {
-				if (te.th32OwnerProcessID == currentProcessId && te.th32ThreadID != currentThreadId) {
-					HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-					if (hThread) {
-						if (pause) SuspendThread(hThread);
-						else ResumeThread(hThread);
-						CloseHandle(hThread);
-					}
-				}
-			} while (Thread32Next(hSnapshot, &te));
-		}
-		CloseHandle(hSnapshot);
-	}
+	// No-op: Suspending all host threads via CreateToolhelp32Snapshot is dangerous and causes deadlocks/crashes
+	// on Wine/Proton/Android (due to wineserver, DXVK and Unix backend threads).
+	(void)pause;
 }
 
 void NetcoreSetup() {
@@ -1010,10 +997,17 @@ void UtilityMainThread(const HMODULE instance) noexcept {
 		reinterpret_cast<LPTHREAD_START_ROUTINE>(SpawnNetScrap),
 		instance, NULL, nullptr
 	);
-	
-	SyncMods();
-	
-	micro::g_SyncCompleted.store(true);
+
+	// git pull в ФОНЕ, не блокируя установку хуков. Раньше SyncMods() был
+	// синхронным ДО NetcoreSetup, из-за чего хук на fReadLua вставал только
+	// после git-пулла — а игра успевала прочитать gamedata/def/sounds.lua
+	// раньше, и mod.lua не грузился (работало только со 2-го запуска).
+	// Теперь хуки встают сразу; CustomExecLua внутри ждёт g_SyncCompleted,
+	// поэтому mod.lua подхватится ровно когда моды докачаются.
+	std::thread([] {
+		SyncMods();
+		micro::g_SyncCompleted.store(true);
+	}).detach();
 
 	NetcoreSetup();
 
@@ -1040,19 +1034,21 @@ void UtilityMainThread(const HMODULE instance) noexcept {
 */
 
 
-//автоскип __debugbreak()
+//автоскип __debugbreak() (EXCEPTION_BREAKPOINT / 0x80000003)
 LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS ExceptionInfo)
 {
-	if (ExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT)
+	if (ExceptionInfo && ExceptionInfo->ExceptionRecord)
 	{
-		DWORD_PTR address = (DWORD_PTR)ExceptionInfo->ExceptionRecord->ExceptionAddress;
-
-#ifdef _WIN64
-		ExceptionInfo->ContextRecord->Rip++;
+		DWORD code = ExceptionInfo->ExceptionRecord->ExceptionCode;
+		if (code == EXCEPTION_BREAKPOINT || code == 0x80000003)
+		{
+#if defined(_WIN64) || defined(_M_X64) || defined(__x86_64__)
+			ExceptionInfo->ContextRecord->Rip++;
 #else
-		ExceptionInfo->ContextRecord->Eip++;
+			ExceptionInfo->ContextRecord->Eip++;
 #endif
-		return EXCEPTION_CONTINUE_EXECUTION;
+			return EXCEPTION_CONTINUE_EXECUTION;
+		}
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
 }

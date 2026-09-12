@@ -1,4 +1,4 @@
-﻿#include "micro.h"
+#include "micro.h"
 #include <filesystem>
 #include <list>
 #include <cstring>   // strlen/strstr (MSVC pulled these in transitively)
@@ -148,8 +148,44 @@ constexpr uint32_t fnv1a_32(const char* s, size_t count) {
     return hash;
 }
 
+// Регистрирует кастомные Lua C-функции (AddLocalization и т.п.) в глобальный
+// Lua-стейт игры. Идемпотентна и безопасна для вызова на КАЖДОМ хукнутом чтении
+// lua: один раз успешно зарегистрировала - дальше no-op; если стейт ещё не готов
+// (сигнатура не разрезолвлена) - тихо повторит на следующем вызове.
+//
+// Раньше регистрация висела ТОЛЬКО в ветке gamedata/def/sounds.lua. Если игра
+// успевала прочитать sounds.lua до установки хука на fReadLua (гонка на старте),
+// ветка не срабатывала, функции не регистрировались, и knowledge_base.lua / моды
+// падали с "attempt to call global 'AddLocalization' (a nil value)" -> весь
+// контент сваливался в "базовый креатив". Теперь регистрируем при первом же
+// хукнутом чтении lua, когда стейт готов, независимо от порядка файлов.
+static std::atomic<bool> g_customFuncsRegistered{ false };
+static void EnsureCustomLuaFuncs() {
+    if (g_customFuncsRegistered.load()) return;
+    if (!xocore::vGlobalLuaState || !xocore::fLuaAddCFunction) return; // ещё не готово - повтор на след. вызове
+    try {
+        xocore::lFuncDef p;
+        p = { "ScriptWriteFile", "void DeleteFile( string fileName, string data )", "write specified string into file", micro::ScriptWriteFile };
+        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        p = { "DeleteFile", "int DeleteFile( string fileName )", "delete file", micro::ScriptDeleteFile };
+        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        p = { "AddLocalization", "void AddLocalization( string techName, string newName )", "Adds localization to any str", micro::ScriptAddLocalization };
+        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        p = { "RemoveLocalization", "void RemoveLocalization( string techName )", "Remove localization from any str", micro::ScriptRemoveLocalization };
+        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        p = { "DebugBreak", "void DebugBreak( void )", "Breakpoint for debug", micro::ScriptDebugBreak };
+        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        g_customFuncsRegistered.store(true);
+        printf("Custom lua funcs registered\n");
+    }
+    catch (...) {
+        printf("EnsureCustomLuaFuncs failed, will retry\n");
+    }
+}
+
 bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
-    WAVES_HOOK("CustomExecLua");
+    std::string _dbgName = std::string("CustomExecLua: ") + (a2 && a2->data ? a2->data : "<null>");
+    WAVES_HOOK(_dbgName.c_str());
     if (!g_SyncCompleted.load()) {
         // Поток игры заходит сюда и безопасно циклится.
         // Он не держит Loader Lock или Heap Lock, поэтому Git не зависнет!
@@ -157,6 +193,10 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+
+    // Гарантируем, что кастомные lua-функции доступны ДО того, как их вызовут
+    // knowledge_base.lua или mod.lua - независимо от порядка чтения файлов.
+    EnsureCustomLuaFuncs();
 
     printf("Fake lua %s\n", a2->data);
     if (strncmp(a2->data, "gamedata/knowledge_base.lua", 27) == 0) {
@@ -203,43 +243,17 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
         
         //MessageBoxA(NULL, a2->data, "Waves::ERROR", MB_OK);
         customModInitialized = true;
-        xocore::lFuncDef p;
-        p = {
-            "ScriptWriteFile",
-            "void DeleteFile( string fileName, string data )",
-            "write specified string into file",
-            micro::ScriptWriteFile };
-        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
-        p = {
-            "DeleteFile",
-            "int DeleteFile( string fileName )",
-            "delete file",
-            micro::ScriptDeleteFile };
-        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
-        p = {
-            "AddLocalization",
-            "void AddLocalization( string techName, string newName )",
-            "Adds localization to any str",
-            micro::ScriptAddLocalization };
-        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
-        p = {
-            "RemoveLocalization",
-            "void RemoveLocalization( string techName )",
-            "Remove localization from any str",
-            micro::ScriptRemoveLocalization };
-        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
-        p = {
-            "DebugBreak",
-            "void DebugBreak( void )",
-            "Breakpoint for debug",
-            micro::ScriptDebugBreak };
-        xocore::fLuaAddCFunction(xocore::vGlobalLuaState, &p);
+        // Функции уже зарегистрированы в EnsureCustomLuaFuncs() вверху хука;
+        // вызов идемпотентен и здесь лишь страхует.
+        EnsureCustomLuaFuncs();
         printf("Executing custom lua\n");
 
         bool ret = ExecLuaOrig(a1, a2, a3); //Возможна утечка памяти :з
         printf("Orig done\n");
         //MessageBoxA(NULL, a2, "Waves::ERROR", MB_OK);
-        if (luamodenabled) {
+        // Каждый блок изолирован в try/catch: падение одного мода (битый файл,
+        // исключение) больше не роняет весь хук и не отменяет остальные моды.
+        if (luamodenabled) try {
             //MessageBoxA(NULL, luamodLink.c_str(), "Waves::ERROR", MB_OK);
             HMODULE hModule = nullptr;
             GetModuleHandleEx(
@@ -269,7 +283,9 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
             }
             printf("Luamod initialized\n");
         }
-        if (true) { //stickers
+        catch (...) { printf("Luamod block failed (isolated)\n"); }
+
+        if (true) try { //stickers
             printf("Decals start\n");
             memoryCtrl::ProcessPngFilesThread();
             printf("Decals initialized\n");
@@ -304,8 +320,9 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
             }
             printf("Decals initialized\n");
         }
+        catch (...) { printf("Decals block failed (isolated)\n"); }
 
-        if (true) //propsgen
+        if (true) try //propsgen
         {
             __int64 data[40];
             xocore::fReaderCtor(data);
@@ -324,6 +341,10 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
             size_t pos = 0;
             std::string generatedLua = "";
 
+            // Защита: если props.mxml не прочитался (null / пусто), НЕ входим в
+            // цикл. content_size - 6 при content_size==0 даёт ~4 млрд (unsigned)
+            // и приводит к чтению по нулевому указателю -> краш.
+            if (raw_data && content_size >= 7)
             while (pos < content_size - 6) { // -6 чтобы не выйти за пределы при сравнении "Model"
                 // Ищем слово "Model"
                 if (memcmp(&raw_data[pos], "Model", 5) == 0) {
@@ -394,6 +415,7 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
             }*/
             printf("Props mod end\n");
         }
+        catch (...) { printf("Props block failed (isolated)\n"); }
 
         return ret;
     }
@@ -640,7 +662,8 @@ struct CustomEntry {
 static std::unordered_map<std::u8string, CustomEntry> localizationTable;
 
 __int64 micro::CustomLocalizeSecond(__int64 a1, poebota_c* a2) {
-    WAVES_HOOK("CustomLocalizeSecond");
+    std::string _dbgName = std::string("CustomLocalizeSecond: ") + (a2 && a2->data ? reinterpret_cast<const char*>(a2->data) : "<null>");
+    WAVES_HOOK(_dbgName.c_str());
     __int64 originalResult = LocalizeSecondOrig(a1, a2);
 
     if (a1 && a2 && a2->data) {
