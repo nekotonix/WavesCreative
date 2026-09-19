@@ -217,9 +217,13 @@ EntityStruct* SpawnEntity(const char* defName, const char* mobName, Transform in
 	}
 	uintptr_t* first = (uintptr_t*)first_raw;
 
+	// container = *(ctx + 0x28). Движок во ВСЕХ спавн-хелперах (проверено в IDA:
+	// SpawnEntity-хелперы + Clip/SceneCollision спавнеры) берёт EntityContainer как
+	// *(ctx + 40), т.е. индекс [5], а НЕ [3] (+0x18). Старый [3] читал мусор →
+	// "first[3] unreadable/null" и краш при вызове fSpawnEntity с битым this.
 	uintptr_t spawnTarget = 0;
-	if (!SafeReadMem((uintptr_t)(first + 3), spawnTarget) || !spawnTarget) {
-		printf("[spawn] first[3] unreadable/null (first=%p)\n", (void*)first);
+	if (!SafeReadMem((uintptr_t)(first + 5), spawnTarget) || !spawnTarget) {
+		printf("[spawn] container *(ctx+0x28) unreadable/null (ctx=%p)\n", (void*)first);
 		return nullptr;
 	}
 
@@ -228,9 +232,18 @@ EntityStruct* SpawnEntity(const char* defName, const char* mobName, Transform in
 		printf("[spawn] def '%s' not found in table\n", defName);
 		return nullptr;
 	}
+	// a3 = адрес рантайм-id базового класса Entity (word_142BF2470). CreateEntity
+	// делает is-a проверку: v20=*a3; идёт по ancestry дефа `while(id > v20)`; ok
+	// если id==v20. Раньше сюда передавали &idk1 c ХАРДКОДОМ 67 — он меньше всех
+	// реальных class-id, цикл не находил <=67 и уходил за конец массива ancestry
+	// -> access violation (V2 ловил "exception in spawn", ручной спавн крашил
+	// игру). &word_142BF2470 гарантированно есть в ancestry любой Entity.
+	if (!xocore::Entities::vEntityBaseClassId) {
+		printf("[spawn] vEntityBaseClassId is null (sig not resolved) — aborting spawn to avoid crash\n");
+		return nullptr;
+	}
 	printf("[spawn] first=%p target=%p hashed=%p — calling fSpawnEntity\n",
 		(void*)first, (void*)spawnTarget, (void*)hashed_def);
-	unsigned __int16 idk1 = 67; //43 00
 	alignas(16) char zeros[16] = { 0 };
 	hyestr nameStr;
 
@@ -245,7 +258,15 @@ EntityStruct* SpawnEntity(const char* defName, const char* mobName, Transform in
 	nameStr.length = strlen(nameStr.data);
 
 	__int32 sx = -1;
-	__int64 retaddr = xocore::Entities::fSpawnEntity((uintptr_t*)spawnTarget, (unsigned __int16**)hashed_def, &idk1, zeros, &nameStr, 1, 0LL, &initTransform, 0, &sx, 0);
+	// ПОСЛЕДНИЙ аргумент (a11) ДОЛЖЕН быть 1, а не 0.
+	// CreateEntity (fSpawnEntity) содержит клиентский assert:
+	//   if (isClient && *networkId == -1 && !a11) __debugbreak();
+	// "Try to spawn network entity w/o specified networkId". Мы — клиент на
+	// приватном сервере, а Chassis_* и прочие геймплей-энтити СЕТЕВЫЕ, networkId
+	// не задан (sx=-1) → при a11=0 движок падал. a11=1 уводит на ветку
+	// "заспавнить ЛОКАЛЬНУЮ сетевую энтити с сгенерированным id" (движковые
+	// спавнеры не падают лишь потому, что крутятся серверно, isClient=0).
+	__int64 retaddr = xocore::Entities::fSpawnEntity((uintptr_t*)spawnTarget, (unsigned __int16**)hashed_def, xocore::Entities::vEntityBaseClassId, zeros, &nameStr, 1, 0LL, &initTransform, 0, &sx, 1);
 
 	printf("[spawn] fSpawnEntity returned %p\n", (void*)retaddr);
 	return (EntityStruct*)retaddr;
@@ -479,9 +500,14 @@ void SafeSetPos(EntityStruct* ent, Transform t) {
 			t.rotation.z * current.rotation.z +
 			t.rotation.w * current.rotation.w;
 
-		// Если позиция/скейл сдвинулись меньше чем на ~0.01, а поворот почти не изменился — пропускаем
-		// Это гасит "микро-вибрации" ImGuizmo и дает физическому потоку время на обработку
-		if (distSq < 0.0001f && scaleDistSq < 0.0001f && std::abs(quatDot) > 0.9999f) {
+		// Пропускаем ТОЛЬКО практически идентичный ретрансфер (мышь стоит на месте).
+		// ВАЖНО: гизмо-путь одиночного объекта применяет поворот ПОКАДРОВО-ИНКРЕМЕНТНО
+		// (матрица пересобирается из живого трансформа каждый кадр). Старый порог
+		// quatDot > 0.9999 (~1.6°) выбрасывал почти каждый кадр вращения при плавном
+		// драге — объект поворачивался в разы меньше, чем гизмо (баг "180°→45°").
+		// Теперь порог ~0.02° по повороту и 0.1мм по позиции: реальные инкременты
+		// проходят, а дубли (мышь неподвижна) по-прежнему гасятся.
+		if (distSq < 1e-8f && scaleDistSq < 1e-8f && std::abs(quatDot) > 0.99999994f) {
 			return;
 		}
 	}

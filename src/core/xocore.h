@@ -443,6 +443,17 @@ namespace xocore {
 		inline uintptr_t* vQwordForSpawn;
 		using tSpawnEntity = __int64 __fastcall (uintptr_t* qword_ptr,unsigned __int16** hashed_def,unsigned __int16* a3, const char* sixteen_zeros, hyestr* a5,int a6,__int64 a7,Transform* a8,char a9,__int32* a10,unsigned __int8 a11);
 		inline tSpawnEntity* fSpawnEntity = nullptr; //внутри lua функции SpawnEntity
+
+		// Адрес глобала word_142BF2470 = рантайм-id базового класса Entity.
+		// Передаётся как a3 в fSpawnEntity. CreateEntity проверяет is-a так:
+		//   v20=*a3; walk def ancestry `while(id > v20)`; ok if id==v20.
+		// Хардкод a3=67 был МЕНЬШЕ всех реальных class-id, цикл никогда не
+		// находил <=67 и уходил за конец массива ancestry -> AV (V2 ловил как
+		// "exception in spawn", ручной спавн крашил игру). &word_142BF2470
+		// гарантированно присутствует в ancestry любой Entity, поэтому цикл
+		// корректно останавливается на совпадении. Движок сам передаёт этот же
+		// глобал (ReadEntityFromXml и кодовые спавнеры).
+		inline unsigned __int16* vEntityBaseClassId = nullptr;
 		
 		using tDespawnEntity = __int64 __fastcall (EntityStruct* entityPtr, __int64 unk); //unk = 0 для Despawn
 		inline tDespawnEntity* fDespawnEntity = nullptr; //внутри lua функции Despawn

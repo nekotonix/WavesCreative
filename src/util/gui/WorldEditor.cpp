@@ -120,10 +120,13 @@ static void BindEntityByGuid(const std::string& guid, EntityStruct* ent, const s
 // по этой позиции, привязываем по guid и переносим настоящим fSetPos
 // (SafeSetPos), который в рантайме работает.
 
-// Каналы спавна, пробуются по очереди с таймаутом ~5с каждый:
-//  0 ScriptRun — консольная команда "scriptrun <lua>" (сценарный lua)
-//  1 LuaRpc    — ExecuteLuaRpc из сетевой таблицы (как чат-команда LuaRpc)
-//  2 Native    — прямой fSpawnEntity через game-loop очередь (может кидать)
+// Каналы спавна, пробуются по очереди:
+//  0 Native   — прямой fSpawnEntity через game-loop очередь. С исправленным
+//               контейнером (*(ctx+0x28)) это стабильный и мгновенный путь:
+//               спавнит сразу в целевой трансформ, привязка по guid в лямбде.
+//  1 ScriptRun — консольная команда "scriptrun <lua>" (сценарный lua) — фолбэк
+//               для дефов, которых нет в нативном реестре.
+//  2 LuaRpc    — ExecuteLuaRpc из сетевой таблицы (как чат-команда LuaRpc)
 struct PendingSpawn {
     std::string guid;
     std::string def;
@@ -218,23 +221,11 @@ static void DispatchSpawnAttempt(PendingSpawn& p) {
     p.framesLeft = 300;
 
     if (p.attempt == 0) {
-        // scriptrun: дебаг-консоль исполняет lua в сценарном окружении
-        std::string script;
-        AppendSpawnLua(script, p);
-        printf("WorldEditor: spawn '%s' via scriptrun\n", p.def.c_str());
-        BaseCommands::ExecuteLua(script.c_str());
-    }
-    else if (p.attempt == 1) {
-        std::string script;
-        AppendSpawnLua(script, p);
-        printf("WorldEditor: spawn '%s' via LuaRpc (channel %s)\n",
-            p.def.c_str(), CanServerLua() ? "ok" : "UNAVAILABLE");
-        if (!ExecuteServerLua(script))
-            p.framesLeft = 1; // канала нет — сразу к следующей попытке
-    }
-    else {
-        // нативный fSpawnEntity через игровой цикл — последний шанс.
+        // нативный fSpawnEntity через игровой цикл — основной путь.
         // Спавним сразу в целевой трансформ, привязка по guid внутри лямбды.
+        // Успех детектится IsGuidBound уже через кадр-два, поэтому даём короткий
+        // таймаут: если деф не в нативном реестре, быстро уходим на lua-фолбэк.
+        p.framesLeft = 45;
         printf("WorldEditor: spawn '%s' via native fSpawnEntity\n", p.def.c_str());
         std::string guid = p.guid, def = p.def;
         Transform t = p.target;
@@ -246,6 +237,21 @@ static void DispatchSpawnAttempt(PendingSpawn& p) {
                 printf("WorldEditor: native spawn exception for '%s'\n", def.c_str());
             }
             });
+    }
+    else if (p.attempt == 1) {
+        // scriptrun: дебаг-консоль исполняет lua в сценарном окружении
+        std::string script;
+        AppendSpawnLua(script, p);
+        printf("WorldEditor: spawn '%s' via scriptrun\n", p.def.c_str());
+        BaseCommands::ExecuteLua(script.c_str());
+    }
+    else {
+        std::string script;
+        AppendSpawnLua(script, p);
+        printf("WorldEditor: spawn '%s' via LuaRpc (channel %s)\n",
+            p.def.c_str(), CanServerLua() ? "ok" : "UNAVAILABLE");
+        if (!ExecuteServerLua(script))
+            p.framesLeft = 1; // канала нет — сразу к следующей попытке
     }
 }
 
@@ -1065,8 +1071,19 @@ void WorldEditor::DrawGizmo() {
             // =================================================================
             // ОДИН ОБЪЕКТ — без custom pivot: стандартный путь (гизмо на объекте)
             //                с custom pivot: гизмо на pivotOrigin, объект орбитирует
-            // =================================================================
-            if (selectedEntities.size() == 1 && !useCustomPivot) {
+            //
+            // ВАЖНО (баг "поворот 180°→45°"): оверлей рендерится СВОИМ циклом с
+            // выключенным VSync (OverlayManager Present(0,0)) — сотни кадров в сек,
+            // а fSetPos применяется на игровом потоке по тику. Простой путь ниже
+            // применяет ПОКАДРОВЫЙ инкремент поворота, читая живой (устаревший)
+            // трансформ: за один игровой тик набегает много оверлей-кадров, каждый
+            // читает тот же старый поворот, и «последний победил» → доезжает лишь
+            // один кадр-инкремент. Translate/Scale в ImGuizmo самокорректируются к
+            // абсолютной цели (мышь/старт-скейл), поэтому лаг им не мешает, а ROTATE
+            // чисто инкрементный — и теряет кадры. Поэтому ОДИНОЧНЫЙ ПОВОРОТ гоним
+            // через абсолютный s_drag-путь (deltaQuat от старта драга), который
+            // невосприимчив к устаревшему чтению. Translate/Scale остаются здесь.
+            if (selectedEntities.size() == 1 && !useCustomPivot && gizmoOp != ImGuizmo::ROTATE) {
                 EntityStruct* entity = selectedEntities[0];
                 float objectMatrix[16];
                 TransformToMatrix(entity->transformation, objectMatrix);

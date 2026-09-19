@@ -100,7 +100,18 @@ struct PatternConfig {
     std::string fHashDefName = "48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 8B F0 48 8B EA 48 8B F9 4D 85 C0";
     std::string fSearchDefByHash = "48 8B 05 ?? ?? ?? ?? 4C 8B D1 44 8B C2 49 C1 E8 10 41 81 E0 FF 0F 00 00 44 0F B7 CA 4E 8B 04 C0 8B 41 3C";
     std::string vSomeQwordForSearch = "48 8B 35 ? ? ? ? 89 7D";
-    std::string vQwordForSpawn = "48 8B 35 ? ? ? ? 73";
+    // БЫЛО "48 8B 35 ? ? ? ? 73" — БАЙТ-В-БАЙТ совпадало с vQwordForTraceLine ниже,
+    // поэтому PatternScan возвращал ПЕРВОЕ совпадение (глобал трейслайна) → нативный
+    // спавн читал чужую структуру → "first[3] unreadable/null" и краш. Новая сигнатура —
+    // уникальный геттер мирового контекста ctx (проверен в IDA: fSpawnEntity получает
+    // container = *(ctx+0x28)): mov rax,[ctx]; mov rcx,[rax+10h]; inc qword[rcx+4C90h]; ret.
+    // OpToAddr(...,3,7) даёт адрес глобала ctx.
+    std::string vQwordForSpawn = "48 8B 05 ? ? ? ? 48 8B 48 10 48 FF 81 90 4C 00 00 C3";
+    // Глобал word_142BF2470 (id базового класса Entity), передаётся как a3 в
+    // fSpawnEntity. Сигнатура — уникальный сайт `lea r8, word_142BF2470` внутри
+    // ReadEntityFromXml: mov [rsp+40],0 ; lea r8,word_142BF2470 ; mov [rsp+38],rax.
+    // OpToAddr(...,11,15) даёт адрес глобала (lea начинается на смещении 8).
+    std::string vEntityBaseClassId = "C7 44 24 40 00 00 00 00 4C 8D 05 ? ? ? ? 48 89 44 24 38";
     std::string fDespawnEntity = "48 8B C4 57 48 81 EC ? ? ? ? 48 89 58 ? 44 0F B6 CA";
 
     std::string fTraceLine = "48 89 4C 24 ? 53 41 54 41 55 41 57 48 83 EC ? 8B 84 24";
@@ -307,9 +318,10 @@ void xocore::NetScrap(std::string ApiSignUrl, std::string GameVersion) {
             if (json.contains("vSomeQwordForSearch") && json["vSomeQwordForSearch"].is_string()) {
                 g_PatternConfig.vSomeQwordForSearch = json["vSomeQwordForSearch"];
             }
-            if (json.contains("vQwordForSpawn") && json["vQwordForSpawn"].is_string()) {
-                g_PatternConfig.vQwordForSpawn = json["vQwordForSpawn"];
-            }
+            // vQwordForSpawn НАМЕРЕННО НЕ импортируется с сервера: используем только
+            // захардкоженную (исправленную) сигнатуру геттера мирового контекста.
+            // Старое серверное значение совпадало с vQwordForTraceLine и ломало
+            // нативный спавн — отвязались от него.
             if (json.contains("fDespawnEntity") && json["fDespawnEntity"].is_string()) {
                 g_PatternConfig.fDespawnEntity = json["fDespawnEntity"];
             }
@@ -432,7 +444,7 @@ namespace {
             P(vStringTableArray), P(vEntitiesTable), P(vSomeEntitiesMask), P(fSetPos),
             P(fGetClassByName), P(vIegCam), P(vFovCvar),
             P(fSpawnEntity), P(fHashDefName), P(fSearchDefByHash),
-            P(vSomeQwordForSearch), P(vQwordForSpawn), P(fDespawnEntity),
+            P(vSomeQwordForSearch), P(vQwordForSpawn), P(vEntityBaseClassId), P(fDespawnEntity),
             P(fTraceLine), P(vQwordForTraceLine), P(fReadScene), P(fGAMELOOP),
             P(fReaderCtor), P(fReaderDtor), P(vPatchReplay), P(fStartReplayRecord), P(fIsHangar),
             P(fGetLocalizeNames), P(vIsReplayPlaying), P(fReadAsset), P(vMagicXmm),
@@ -739,6 +751,17 @@ bool xocore::InitializeVariables() {
     else {
         MessageBoxA(NULL, "Failed patch qwr spwn", "Waves::Update", MB_OK);
         return false;
+    }
+    // a3 для fSpawnEntity: адрес id базового класса Entity. lea начинается на
+    // смещении 8 в паттерне, disp32 на 11, конец инструкции на 15.
+    // НЕ фатально: если сигнатура не сойдётся в новой версии — SpawnEntity сам
+    // откажется спавнить (вернёт null) вместо краша, а self-test подсветит bad-sig.
+    auto vTempEntBase = (unsigned __int16*)memory::OpToAddr(memory::PatternScan(g_PatternConfig.vEntityBaseClassId.c_str()), 11, 15);
+    if (vTempEntBase != nullptr) {
+        Entities::vEntityBaseClassId = vTempEntBase;
+    }
+    else {
+        printf("[sig] vEntityBaseClassId NOT resolved - native spawn will be disabled\n");
     }
     auto vTempForTrace = (uintptr_t*)memory::OpToAddr(memory::PatternScan(g_PatternConfig.vQwordForTraceLine.c_str()), 3,7);
     if (vTempForTrace != nullptr) {
