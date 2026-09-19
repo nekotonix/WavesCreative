@@ -5,6 +5,9 @@
 #include <random>
 #include <memory>
 #include <atomic>
+#include <unordered_map>
+#include <map>
+#include <mutex>
 #include "../../netkot/networksysController.h" // ExecuteLuaRpc для рантайм-спавна
 #include <commdlg.h>
 #ifdef _MSC_VER
@@ -46,6 +49,44 @@ struct MapObject {
 // ---------- global state ------------------------------------
 static std::vector<MapObject> mapObjects;
 
+// Запрос на сброс состояния редактора при смене карты. CustomReadScene (хук
+// загрузки сцены) выставляет флаг из ПОТОКА СЦЕНЫ; сам сброс делаем на потоке
+// оверлея в DrawAndInput, чтобы не гонять mapObjects между потоками (иначе
+// рендер иерархии читает вектор, пока сцена его чистит -> краш).
+static std::atomic<bool> g_sceneResetRequested{ false };
+
+// Мостик V2-пропсов: RC_<hash> -> {оригинальная модель, ClassID}. Наполняется
+// из micro.cpp (поток сцены) при переспавне пропов, читается редактором (поток
+// оверлея) при клике по пропу -> мьютекс обязателен.
+struct PropModelMeta { std::string model; std::string classID; };
+static std::unordered_map<std::string, PropModelMeta> g_propModelMap;
+static std::mutex g_propModelMtx;
+
+// Вызывается из micro.cpp::CustomReadScene на смене карты (поток сцены), ДО
+// регистрации пропсов новой карты. Чистит мостик здесь же (тот же поток, до
+// WorldEditorRegisterPropModel), а список объектов сбрасываем через флаг на
+// потоке оверлея — иначе оверлей-сброс мог бы стереть свежие регистрации.
+void WorldEditorRequestSceneReset() {
+    g_sceneResetRequested = true;
+    std::lock_guard<std::mutex> lk(g_propModelMtx);
+    g_propModelMap.clear();
+}
+
+void WorldEditorRegisterPropModel(const std::string& rcDef, const std::string& modelName, const std::string& classID) {
+    if (rcDef.empty()) return;
+    std::lock_guard<std::mutex> lk(g_propModelMtx);
+    g_propModelMap[rcDef] = { modelName, classID };
+}
+
+static bool LookupPropModel(const std::string& rcDef, std::string& outModel, std::string& outClassID) {
+    std::lock_guard<std::mutex> lk(g_propModelMtx);
+    auto it = g_propModelMap.find(rcDef);
+    if (it == g_propModelMap.end()) return false;
+    outModel = it->second.model;
+    outClassID = it->second.classID;
+    return true;
+}
+
 static EditorTool      currentTool = EditorTool::Select;
 static TransformSpace  currentSpace = TransformSpace::World;
 static PivotMode       currentPivot = PivotMode::Center;
@@ -77,6 +118,92 @@ static bool        showCreateModal = false;
 static char        createName[128] = "New Object";
 static char        createDef[128] = "";
 static bool        createIsProp = false;
+
+// ---- Def catalog / favourites -------------------------------------------
+// Каталог известных дефов для меню спавна. Автозаполняется КАЖДЫМ дефом, что
+// реально спавнили/загружали (никакого угадывания имён), плюс ручные
+// добавления. favourite = избранное, group = произвольная категория.
+// Персистится в текстовый файл рядом с DLL (tab-separated: fav\tgroup\tname).
+struct DefCatEntry {
+    std::string name;
+    std::string group;      // "" = ungrouped
+    bool favourite = false;
+};
+static std::vector<DefCatEntry> g_defCatalog;
+static bool  g_defCatalogLoaded = false;
+static char  g_defSearch[128] = "";
+static int   g_defCtxIndex = -1;         // строка под контекстным меню
+static char  g_defGroupBuf[64] = "";     // ввод группы в контекстном меню
+
+// Полный список дефов движка (перечисляется по кнопке через EnumerateDefs),
+// сгруппированный по имени класса. Не персистится — только для просмотра/выбора.
+static std::map<std::string, std::vector<std::string>> g_engineDefsByClass;
+static bool  g_engineDefsLoaded = false;
+static int   g_engineDefsCount = 0;
+
+static std::string DefCatalogPath() {
+    char buf[MAX_PATH] = { 0 };
+    HMODULE hm = nullptr;
+    // модуль по адресу локальной функции = наша DLL, кладём файл в её папку
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCSTR)&DefCatalogPath, &hm);
+    GetModuleFileNameA(hm, buf, MAX_PATH);
+    std::string p(buf);
+    size_t slash = p.find_last_of("\\/");
+    return (slash == std::string::npos ? std::string() : p.substr(0, slash + 1)) + "waves_editor_defs.txt";
+}
+
+static void SaveDefCatalog() {
+    std::ofstream f(DefCatalogPath(), std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    for (auto& e : g_defCatalog)
+        f << (e.favourite ? 1 : 0) << '\t' << e.group << '\t' << e.name << '\n';
+}
+
+static void LoadDefCatalog() {
+    g_defCatalogLoaded = true;
+    std::ifstream f(DefCatalogPath(), std::ios::binary);
+    if (!f) return;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        DefCatEntry e;
+        e.favourite = (line[0] == '1');
+        e.group = line.substr(t1 + 1, t2 - t1 - 1);
+        e.name = line.substr(t2 + 1);
+        if (!e.name.empty()) g_defCatalog.push_back(std::move(e));
+    }
+}
+
+// Регистрирует деф в каталоге (если ещё нет). Дёргается при спавне/загрузке.
+// RC_<hash> пропсы намеренно НЕ пишем: имена — хэши, для карты бесполезны.
+static void RegisterDef(const std::string& def, const std::string& group = "") {
+    if (def.empty()) return;
+    if (def.rfind("RC_", 0) == 0) return;
+    if (!g_defCatalogLoaded) LoadDefCatalog();
+    for (auto& e : g_defCatalog) {
+        if (e.name == def) {
+            if (e.group.empty() && !group.empty()) { e.group = group; SaveDefCatalog(); }
+            return;
+        }
+    }
+    DefCatEntry e; e.name = def; e.group = group;
+    g_defCatalog.push_back(std::move(e));
+    SaveDefCatalog();
+}
+
+static void ToggleFavourite(const std::string& def) {
+    if (!g_defCatalogLoaded) LoadDefCatalog();
+    for (auto& e : g_defCatalog)
+        if (e.name == def) { e.favourite = !e.favourite; SaveDefCatalog(); return; }
+    DefCatEntry e; e.name = def; e.favourite = true;
+    g_defCatalog.push_back(std::move(e));
+    SaveDefCatalog();
+}
 
 // -- rename state
 static int         renamingIndex = -1;
@@ -588,6 +715,8 @@ void WorldEditor::SpawnEntity(GameCamera* cameraPtr, const char* def, bool isPro
         CameraTrans.position.y = cameraPtr->position.y + dir.y * distance;
         CameraTrans.position.z = cameraPtr->position.z + dir.z * distance;
     }
+
+    if (!isProp) RegisterDef(def); // пополняем каталог реальным дефом
 
     MapObject obj;
     obj.name = (mobName && mobName[0]) ? mobName : def;
@@ -1339,7 +1468,9 @@ bool WorldEditor::SavePropsFile(const std::string& path) {
         SetAttr(obj.attrs, "Guid", obj.guid);
         if (!obj.name.empty()) SetAttr(obj.attrs, "Name", obj.name);
         WriteTransformAttrs(obj);
-        SetAttr(obj.attrs, "SkinName", obj.skin);
+        // пустой SkinName не пишем — реальные props.mxml его опускают
+        if (!obj.skin.empty())            SetAttr(obj.attrs, "SkinName", obj.skin);
+        else                              RemoveAttr(obj.attrs, "SkinName");
         // не трогаем неизвестные значения CollisionType — только наш Disabled
         const std::string* ct = FindAttr(obj.attrs, "CollisionType");
         if (!obj.physics)                     SetAttr(obj.attrs, "CollisionType", "Disabled");
@@ -1413,6 +1544,7 @@ bool WorldEditor::LoadMxmlFile(const std::string& path) {
         }
         else {
             if (const std::string* v = FindAttr(obj.attrs, "Def")) obj.def = *v;
+            RegisterDef(obj.def); // деф из scene.mxml — в каталог
             obj.entityClass = obj.def;
             if (const std::string* v = FindAttr(obj.attrs, "Skin")) obj.skin = *v;
             const std::string* col = FindAttr(obj.attrs, "collision");
@@ -1724,6 +1856,174 @@ void WorldEditor::DrawLeftSidebar() {
 
 
 
+// case-insensitive substring (пустая игла = совпадает всегда)
+static bool StrContainsCI(const std::string& hay, const char* needle) {
+    if (!needle || !needle[0]) return true;
+    std::string h = hay, n = needle;
+    std::transform(h.begin(), h.end(), h.begin(), [](unsigned char c) { return (char)::tolower(c); });
+    std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return (char)::tolower(c); });
+    return h.find(n) != std::string::npos;
+}
+
+// Правая панель Create Object: поиск + избранное + группы + список. Клик по
+// имени подставляет его в поле Def. ПКМ по строке — задать группу / удалить.
+static void DrawDefBrowserPanel() {
+    if (!g_defCatalogLoaded) LoadDefCatalog();
+
+    ImGui::Text("Def Browser");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##defsearch", "search...", g_defSearch, IM_ARRAYSIZE(g_defSearch));
+
+    const bool canAdd = createDef[0] != '\0';
+    if (!canAdd) ImGui::BeginDisabled();
+    if (ImGui::Button("+ Add 'Def' to favourites", ImVec2(-1, 0))) {
+        RegisterDef(createDef);
+        for (auto& e : g_defCatalog) if (e.name == createDef) e.favourite = true;
+        SaveDefCatalog();
+    }
+    if (!canAdd) ImGui::EndDisabled();
+    ImGui::Separator();
+
+    int pendingRemove = -1;
+    ImGui::BeginChild("##deflist", ImVec2(0, 0), false);
+
+    if (g_defCatalog.empty())
+        ImGui::TextWrapped("Empty. Spawn or load objects to fill this list, or type a Def above and press '+ Add'.");
+
+    auto pass = [&](const DefCatEntry& e) {
+        return StrContainsCI(e.name, g_defSearch) || StrContainsCI(e.group, g_defSearch);
+    };
+
+    auto row = [&](int idx) {
+        DefCatEntry& e = g_defCatalog[idx];
+        ImGui::PushID(idx);
+        if (ImGui::SmallButton(e.favourite ? "*" : "o")) { e.favourite = !e.favourite; SaveDefCatalog(); }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(e.favourite ? "Unfavourite" : "Favourite");
+        ImGui::SameLine();
+        const bool sel = (strcmp(createDef, e.name.c_str()) == 0);
+        if (ImGui::Selectable(e.name.c_str(), sel))
+            strncpy_s(createDef, e.name.c_str(), IM_ARRAYSIZE(createDef) - 1);
+        if (ImGui::IsItemHovered() && !e.group.empty()) ImGui::SetTooltip("group: %s", e.group.c_str());
+        if (ImGui::BeginPopupContextItem("row")) {
+            ImGui::TextDisabled("%s", e.name.c_str());
+            ImGui::SetNextItemWidth(160);
+            ImGui::InputTextWithHint("##grp", "group name", g_defGroupBuf, IM_ARRAYSIZE(g_defGroupBuf));
+            if (ImGui::Button("Set group")) { e.group = g_defGroupBuf; SaveDefCatalog(); ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Clear")) { e.group.clear(); SaveDefCatalog(); ImGui::CloseCurrentPopup(); }
+            ImGui::Separator();
+            if (ImGui::Button("Remove from catalog")) { pendingRemove = idx; ImGui::CloseCurrentPopup(); }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    };
+
+    // 1) Favourites (float to top, показываем только тут)
+    bool anyFav = false;
+    for (auto& e : g_defCatalog) if (e.favourite && pass(e)) { anyFav = true; break; }
+    if (anyFav && ImGui::CollapsingHeader("Favourites", ImGuiTreeNodeFlags_DefaultOpen))
+        for (int i = 0; i < (int)g_defCatalog.size(); ++i)
+            if (g_defCatalog[i].favourite && pass(g_defCatalog[i])) row(i);
+
+    // 2) группы (непустые, уникальные, сортированы) — без избранных
+    std::vector<std::string> groups;
+    for (auto& e : g_defCatalog)
+        if (!e.group.empty() && !e.favourite &&
+            std::find(groups.begin(), groups.end(), e.group) == groups.end())
+            groups.push_back(e.group);
+    std::sort(groups.begin(), groups.end());
+    for (auto& g : groups) {
+        bool any = false;
+        for (auto& e : g_defCatalog) if (!e.favourite && e.group == g && pass(e)) { any = true; break; }
+        if (!any) continue;
+        if (ImGui::CollapsingHeader(g.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+            for (int i = 0; i < (int)g_defCatalog.size(); ++i)
+                if (!g_defCatalog[i].favourite && g_defCatalog[i].group == g && pass(g_defCatalog[i])) row(i);
+    }
+
+    // 3) ungrouped — без избранных
+    bool anyUn = false;
+    for (auto& e : g_defCatalog) if (!e.favourite && e.group.empty() && pass(e)) { anyUn = true; break; }
+    if (anyUn && ImGui::CollapsingHeader("Ungrouped", ImGuiTreeNodeFlags_DefaultOpen))
+        for (int i = 0; i < (int)g_defCatalog.size(); ++i)
+            if (!g_defCatalog[i].favourite && g_defCatalog[i].group.empty() && pass(g_defCatalog[i])) row(i);
+
+    // ---- Все дефы движка (перечисление по кнопке) -------------------------
+    ImGui::Separator();
+    if (!g_engineDefsLoaded) {
+        if (ImGui::Button("Load all engine defs", ImVec2(-1, 0))) {
+            std::vector<std::pair<std::string, std::string>> defs;
+            EnumerateDefs(defs);
+            g_engineDefsByClass.clear();
+            int shown = 0;
+            for (auto& d : defs) {
+                if (d.first.rfind("RC_", 0) == 0) continue; // синтетические V2-пропсы — шум
+                g_engineDefsByClass[d.second.empty() ? "(no class)" : d.second].push_back(d.first);
+                ++shown;
+            }
+            for (auto& kv : g_engineDefsByClass) {
+                std::sort(kv.second.begin(), kv.second.end());
+                kv.second.erase(std::unique(kv.second.begin(), kv.second.end()), kv.second.end());
+            }
+            g_engineDefsCount = shown;
+            g_engineDefsLoaded = true;
+        }
+    }
+    else {
+        ImGui::Text("Engine defs: %d in %d classes", g_engineDefsCount, (int)g_engineDefsByClass.size());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reload")) { g_engineDefsLoaded = false; g_engineDefsByClass.clear(); }
+
+        auto isFav = [&](const std::string& name) {
+            for (auto& e : g_defCatalog) if (e.name == name) return e.favourite;
+            return false;
+        };
+
+        for (auto& kv : g_engineDefsByClass) {
+            const std::string& cls = kv.first;
+            const bool classMatches = StrContainsCI(cls, g_defSearch);
+            bool any = classMatches;
+            if (!any)
+                for (auto& nm : kv.second) if (StrContainsCI(nm, g_defSearch)) { any = true; break; }
+            if (!any) continue;
+
+            char hdr[192];
+            snprintf(hdr, sizeof(hdr), "%s (%d)###ecls_%s", cls.c_str(), (int)kv.second.size(), cls.c_str());
+            if (ImGui::CollapsingHeader(hdr)) {
+                // видимые (с учётом поиска) имена этого класса -> клиппер, чтобы
+                // не рисовать тысячи Selectable каждый кадр для больших классов
+                static std::vector<const std::string*> vis;
+                vis.clear();
+                for (auto& nm : kv.second)
+                    if (classMatches || StrContainsCI(nm, g_defSearch)) vis.push_back(&nm);
+
+                ImGuiListClipper clip;
+                clip.Begin((int)vis.size());
+                while (clip.Step()) {
+                    for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                        const std::string& nm = *vis[i];
+                        ImGui::PushID(vis[i]);
+                        if (ImGui::SmallButton(isFav(nm) ? "*" : "o")) ToggleFavourite(nm);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add/remove favourite");
+                        ImGui::SameLine();
+                        const bool sel = (strcmp(createDef, nm.c_str()) == 0);
+                        if (ImGui::Selectable(nm.c_str(), sel))
+                            strncpy_s(createDef, nm.c_str(), IM_ARRAYSIZE(createDef) - 1);
+                        ImGui::PopID();
+                    }
+                }
+            }
+        }
+    }
+
+    ImGui::EndChild();
+
+    if (pendingRemove >= 0 && pendingRemove < (int)g_defCatalog.size()) {
+        g_defCatalog.erase(g_defCatalog.begin() + pendingRemove);
+        SaveDefCatalog();
+    }
+}
+
 void WorldEditor::DrawCreateModal() {
     if (!showCreateModal) return;
 
@@ -1731,49 +2031,68 @@ void WorldEditor::DrawCreateModal() {
 
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(320, 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(660, 420), ImGuiCond_Appearing);
 
     if (ImGui::BeginPopupModal("Create Object##modal", &showCreateModal,
-        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings))
+        ImGuiWindowFlags_NoSavedSettings))
     {
-        ImGui::Text("Object Name");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputText("##CName", createName, IM_ARRAYSIZE(createName));
+        // ЛЕВАЯ колонка: поля + кнопки. Ширина фикс, чтобы браузер занял остаток.
+        const float leftW = 300.f;
+        ImGui::BeginChild("##createLeft", ImVec2(leftW, 0), false);
+        {
+            ImGui::Text("Object Name");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##CName", createName, IM_ARRAYSIZE(createName));
 
-        ImGui::Spacing();
-        ImGui::Text("Def  (cannot be changed later)");
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputText("##CDef", createDef, IM_ARRAYSIZE(createDef));
-
-        if (EditorV2Enabled) {
             ImGui::Spacing();
-            ImGui::Checkbox("Is Prop (record only, saved to props.mxml)", &createIsProp);
+            ImGui::Text("Def  (cannot be changed later)");
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputText("##CDef", createDef, IM_ARRAYSIZE(createDef));
+
+            if (EditorV2Enabled) {
+                ImGui::Spacing();
+                ImGui::Checkbox("Is Prop (record only, saved to props.mxml)", &createIsProp);
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+
+            if (ImGui::Button("Create", ImVec2(btnW, 0))) {
+                const char* mobName = (createName[0] != '\0') ? createName : nullptr;
+                SpawnEntity(GetCamera(), createDef,
+                    EditorV2Enabled ? createIsProp : false,
+                    g_spawnDistance, mobName);
+
+                // Shift+Create — окно НЕ закрываем и поля (Def/имя) сохраняем,
+                // чтобы быстро наспавнить много объектов подряд без переоткрытия.
+                if (!ImGui::GetIO().KeyShift) {
+                    strncpy_s(createName, "New Object", IM_ARRAYSIZE(createName));
+                    createDef[0] = '\0';
+                    createIsProp = false;
+                    showCreateModal = false;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Hold Shift to create multiple without closing");
+
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(btnW, 0))) {
+                showCreateModal = false;
+                ImGui::CloseCurrentPopup();
+            }
         }
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-
-        float btnW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-
-        if (ImGui::Button("Create", ImVec2(btnW, 0))) {
-            const char* mobName = (createName[0] != '\0') ? createName : nullptr;
-            SpawnEntity(GetCamera(), createDef,
-                EditorV2Enabled ? createIsProp : false,
-                g_spawnDistance, mobName);
-
-            strncpy_s(createName, "New Object", IM_ARRAYSIZE(createName));
-            createDef[0] = '\0';
-            createIsProp = false;
-            showCreateModal = false;
-            ImGui::CloseCurrentPopup();
-        }
+        ImGui::EndChild();
 
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(btnW, 0))) {
-            showCreateModal = false;
-            ImGui::CloseCurrentPopup();
-        }
+
+        // ПРАВАЯ колонка: браузер дефов
+        ImGui::BeginChild("##createRight", ImVec2(0, 0), true);
+        DrawDefBrowserPanel();
+        ImGui::EndChild();
 
         ImGui::EndPopup();
     }
@@ -2558,10 +2877,25 @@ void WorldEditor::HandleEntitySelection() {
         obj.def = defName ? defName : "";
         obj.entityClass = obj.def;
         obj.engineName = GetEntityWorldName(ent); // для lua-деспавна; "" если не прочиталось
-        obj.name = !obj.engineName.empty() ? obj.engineName
-            : (obj.def.empty() ? "picked_entity" : obj.def);
         obj.guid = GenerateGuid();
         obj.entity = ent;
+
+        // V2-проп? Деф вида RC_<hash> — это переспавненный инстанс из props.mxml.
+        // Помечаем его как prop и подставляем ОРИГИНАЛЬНУЮ модель + ClassID из
+        // мостика, чтобы правки ушли обратно в props.mxml (<instance Name=модель
+        // ClassID=guid>), а не в scene.mxml как RC_-деф.
+        std::string mdl, cid;
+        if (!obj.def.empty() && LookupPropModel(obj.def, mdl, cid)) {
+            obj.isProp = true;
+            obj.entityClass = "PropInstance";
+            obj.name = mdl;                              // props.mxml: Name = путь модели
+            SetAttr(obj.attrs, "ClassID", cid);
+            SetAttr(obj.attrs, "Name", mdl);
+        }
+        else {
+            obj.name = !obj.engineName.empty() ? obj.engineName
+                : (obj.def.empty() ? "picked_entity" : obj.def);
+        }
         mapObjects.push_back(std::move(obj));
     }
 
@@ -2579,6 +2913,18 @@ void WorldEditor::InputProcessor() {
         else if (IsButtonPressed('W')) currentTool = EditorTool::Move;
         else if (IsButtonPressed('E')) currentTool = EditorTool::Rotate;
         else if (IsButtonPressed('R')) currentTool = EditorTool::Scale;
+    }
+
+    // Ctrl+D — дублировать выделенные объекты. Edge-detect (одно срабатывание на
+    // нажатие) и не в текстовых полях, чтобы не мешать вводу Def/имени.
+    {
+        static bool dupWasDown = false;
+        const bool dupDown = IsButtonPressed(VK_CONTROL) && IsButtonPressed('D');
+        if (dupDown && !dupWasDown && !ImGui::GetIO().WantTextInput) {
+            DuplicateSelectedObjects(-1);
+            UpdateStatusBar("Duplicated selection (Ctrl+D)", ImVec4(0.4f, 0.8f, 1.0f, 1.0f));
+        }
+        dupWasDown = dupDown;
     }
 
     // клики по окнам редактора не должны улетать в мир
@@ -2638,6 +2984,19 @@ void WorldEditor::DrawAndInput() {
             }
         }
         editor_alreadyPressed = insertIsDown;
+    }
+
+    // смена карты: выкидываем устаревшие записи. Их entity уже уничтожены
+    // движком при тир-дауне старой сцены -> НЕ деспавним (указатели висячие),
+    // просто чистим список/выделение/очередь и пути файлов.
+    if (g_sceneResetRequested.exchange(false)) {
+        mapObjects.clear();
+        selectedEntities.clear();
+        g_pendingSpawns.clear();
+        g_scenePath.clear();
+        g_propsPath.clear();
+        g_selectionDirty = false;
+        UpdateStatusBar("Scene changed - editor list cleared", ImVec4(0.7f, 0.7f, 0.7f, 1.f));
     }
 
     // ловим entity, заспавненные через серверный lua (работает и при скрытом UI)

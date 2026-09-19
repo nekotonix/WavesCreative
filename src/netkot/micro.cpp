@@ -482,7 +482,13 @@ struct CustomPropData {
     std::string CollisionType;
     std::string IgnoreOccluder;
     std::string FadeGroup;
+    std::string ClassID;   // GUID render-content класса из props.mxml (для round-trip в редакторе)
 };
+
+// Определена в WorldEditor.cpp. Регистрирует связь RC_<hash> -> {модель, ClassID},
+// чтобы редактор при клике по переспавненному пропу знал его оригинальный путь
+// модели и писал правки обратно в props.mxml (а не как RC_-деф в scene.mxml).
+void WorldEditorRegisterPropModel(const std::string& rcDef, const std::string& modelName, const std::string& classID);
 
 // Глобальный (или классовый) вектор для сбора пропсов
 std::vector<CustomPropData> GExtractedProps;
@@ -517,11 +523,19 @@ std::string ExtractValueFromMXML(const char* buffer, unsigned int size, const st
     return "";
 }
 
+// Определена в WorldEditor.cpp: просит редактор сбросить список объектов при
+// смене карты (сам сброс происходит на потоке оверлея, тут только флаг).
+void WorldEditorRequestSceneReset();
+
 // Твой хук
 __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
     WAVES_HOOK("CustomReadScene");
     // диагностика: в этом контексте нативный спавн работает — важно знать поток
     printf("[readscene] tid=%lu\n", GetCurrentThreadId());
+
+    // смена карты: старые entity редактора уже мертвы — чистим его иерархию,
+    // иначе тронутые объекты (RC_-пропсы, копии) висят в списке следующей карты
+    WorldEditorRequestSceneReset();
 
     if (!EditorV2Enabled) {
         return ReadSceneOrig(a1, a2, a3);
@@ -591,6 +605,7 @@ __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
                 prop.CollisionType = ExtractValueFromMXML(read_content, content_size, "CollisionType", offset, next_instance);
                 prop.IgnoreOccluder = ExtractValueFromMXML(read_content, content_size, "IgnoreOccluder", offset, next_instance);
                 prop.FadeGroup = ExtractValueFromMXML(read_content, content_size, "FadeGroup", offset, next_instance);
+                prop.ClassID = ExtractValueFromMXML(read_content, content_size, "ClassID", offset, next_instance);
 
                 if (!prop.Name.empty()) {
                     GExtractedProps.push_back(prop);
@@ -615,6 +630,8 @@ __int64 micro::CustomReadScene(__int64 a1, __int64 a2, __m128* a3) {
 
         uint32_t hash = fnv1a_32(prop.Name.c_str(), prop.Name.length());
         std::string new_defName = "RC_" + std::to_string(hash);
+        // мостик для редактора: RC_<hash> -> оригинальная модель + ClassID
+        WorldEditorRegisterPropModel(new_defName, prop.Name, prop.ClassID);
         try {
             EntityStruct* spawnedEntity = SpawnEntity(new_defName.c_str(), nullptr, initTransform);
             if (!spawnedEntity) {

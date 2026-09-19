@@ -358,6 +358,85 @@ std::string GetEntityWorldName(EntityStruct* entity) {
 	return std::string(buf, str_len);
 }
 
+// Резолв интернированной строки по nameId. ТА ЖЕ индирекция, что в
+// GetEntityDefName: pool_array = *vMagicXmm (доп. разыменование!); chunk =
+// pool_array[(nameId>>16)&0xFFF]; строка = chunk + offset + 12 (null-terminated).
+// БАГ 1-й версии: индексировал сам vMagicXmm без первого разыменования -> все
+// имена пустые -> "0 defs".
+static std::string ResolveInternedName(uint32_t nameId) {
+	if (!xocore::vMagicXmm) return "";
+	uint32_t chunkIndex = (nameId >> 16) & 0xFFF;
+	uint16_t offset = (uint16_t)nameId;
+
+	uintptr_t poolArray = 0;
+	if (!SafeReadMem((uintptr_t)xocore::vMagicXmm, poolArray) || !poolArray) return "";
+	uintptr_t chunkAddr = 0;
+	if (!SafeReadMem(poolArray + 8ull * chunkIndex, chunkAddr) || !chunkAddr) return "";
+
+	// читаем до 255 байт и берём по нуль-терминатору (как GetEntityDefName)
+	char buf[256] = {};
+	SIZE_T n = 0;
+	if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(chunkAddr + offset + 12), buf, sizeof(buf) - 1, &n) || n == 0)
+		return "";
+	buf[sizeof(buf) - 1] = '\0';
+	return std::string(buf); // до первого \0
+}
+
+// Перечисляет ВСЕ дефы из таблицы (*vSomeQwordForSearch). Таблица — открытая
+// хэш-мапа (см. fSearchDefByHash sub_14077B290): table+0x00 = массив записей
+// (по 72 байта: +0x00 указатель на класс-дескриптор, +0x08 nameId дефа),
+// table+0x28 = массив голов бакетов (u32-индексы), table+0x30 = массив цепочки
+// (next-индексы), table+0x3C = маска (кол-во бакетов - 1). Имя класса берём из
+// classDesc+0x20 (nameId) — используем как группу.
+void EnumerateDefs(std::vector<std::pair<std::string, std::string>>& out) {
+	out.clear();
+	if (!xocore::Entities::vSomeQwordForSearch) return;
+
+	uintptr_t table = 0;
+	if (!SafeReadMem((uintptr_t)xocore::Entities::vSomeQwordForSearch, table) || !table) return;
+
+	uintptr_t entriesBase = 0, bucketsPtr = 0, chainPtr = 0;
+	uint32_t mask = 0;
+	if (!SafeReadMem(table + 0x00, entriesBase) || !entriesBase) return;
+	if (!SafeReadMem(table + 0x28, bucketsPtr) || !bucketsPtr) return;
+	if (!SafeReadMem(table + 0x30, chainPtr) || !chainPtr) return;
+	if (!SafeReadMem(table + 0x3C, mask)) return;
+	if (mask == 0 || mask > 0x00FFFFFF) return; // sanity: не гоним цикл на мусоре
+
+	out.reserve(4096);
+	uint32_t walked = 0; // диагностика: сколько записей обошли vs сколько имён достали
+	for (uint32_t b = 0; b <= mask; ++b) {
+		uint32_t idx = 0xFFFFFFFF;
+		if (!SafeReadMem(bucketsPtr + 4ull * b, idx)) continue;
+		int guard = 0;
+		while (idx != 0xFFFFFFFF && guard++ < 2000000) {
+			++walked;
+			uintptr_t entry = entriesBase + 72ull * idx;
+			uint32_t defNameId = 0;
+			uintptr_t classDesc = 0;
+			SafeReadMem(entry + 0x00, classDesc);
+			SafeReadMem(entry + 0x08, defNameId);
+
+			std::string defName = ResolveInternedName(defNameId);
+			if (!defName.empty()) {
+				std::string clsName;
+				if (classDesc) {
+					uint32_t clsNameId = 0;
+					if (SafeReadMem(classDesc + 0x20, clsNameId))
+						clsName = ResolveInternedName(clsNameId);
+				}
+				out.emplace_back(std::move(defName), std::move(clsName));
+			}
+
+			uint32_t next = 0xFFFFFFFF;
+			if (!SafeReadMem(chainPtr + 4ull * idx, next)) break;
+			idx = next;
+		}
+	}
+	printf("[EnumerateDefs] table=%p entries=%p mask=%u walked=%u resolved=%zu\n",
+		(void*)table, (void*)entriesBase, mask, walked, out.size());
+}
+
 EntityStruct* CarEditorGetGhostPart() {
 	uintptr_t car_editor = *xocore::vCarEditor;
 
