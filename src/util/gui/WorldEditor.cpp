@@ -358,7 +358,12 @@ static void DispatchSpawnAttempt(PendingSpawn& p) {
         Transform t = p.target;
         GameLoopWork::PushFuncToMainThread([guid, def, t]() {
             try {
-                BindEntityByGuid(guid, ::SpawnEntity(def.c_str(), nullptr, t));
+                EntityStruct* e = ::SpawnEntity(def.c_str(), nullptr, t);
+                // fSpawnEntity применяет позицию/поворот, но НЕ scale — поэтому
+                // форсим полный трансформ через fSetPos (иначе дубликат
+                // масштабированного объекта спавнился в scale 1,1,1).
+                if (e) SafeSetPos(e, t);
+                BindEntityByGuid(guid, e);
             }
             catch (...) {
                 printf("WorldEditor: native spawn exception for '%s'\n", def.c_str());

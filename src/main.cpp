@@ -46,6 +46,7 @@
 
 inline Config GlobalConfig = ConfigManager::loadOrCreate();
 
+
 struct NetPaths {
 	std::string signLink;
 	std::string versionLink;
@@ -998,6 +999,7 @@ void UtilityMainThread(const HMODULE instance) noexcept {
 		instance, NULL, nullptr
 	);
 
+#ifdef GLOBAL_ENABLE_LUA
 	// git pull в ФОНЕ, не блокируя установку хуков. Раньше SyncMods() был
 	// синхронным ДО NetcoreSetup, из-за чего хук на fReadLua вставал только
 	// после git-пулла — а игра успевала прочитать gamedata/def/sounds.lua
@@ -1008,6 +1010,13 @@ void UtilityMainThread(const HMODULE instance) noexcept {
 		SyncMods();
 		micro::g_SyncCompleted.store(true);
 	}).detach();
+#else
+	// Lua-моды и их синхронизация с git отключены (см. GLOBAL_ENABLE_LUA в
+	// defines.h). SyncMods() не вызывается, но флаг g_SyncCompleted обязательно
+	// нужно взвести, иначе CustomExecLua уйдёт в вечное ожидание
+	// (while (!g_SyncCompleted)) и поток игры зависнет на первом же Lua-exec.
+	micro::g_SyncCompleted.store(true);
+#endif
 
 	NetcoreSetup();
 
@@ -1093,6 +1102,10 @@ int __stdcall DllMain(
 	const void* reserved
 ) {
 	if (reason == DLL_PROCESS_ATTACH) {
+#ifndef GLOBAL_ENABLE_LUA
+		GlobalConfig.luaModEnable = false;
+#endif
+
 		pathes.validateAndCreate();
 
 		// Диагностика лаунчера: файлы (отчёт сигнатур, битые сигнатуры,

@@ -203,34 +203,36 @@ bool micro::CustomExecLua(__int64 a1, poebota_c* a2, char a3) {
         bool ret = ExecLuaOrig(a1, a2, a3); // Сначала выполняем оригинал
 
         try {
-            printf("Knowledge Netmod start\n");
+            if (luamodenabled) {
+                printf("Knowledge Netmod start\n");
 
-            std::string postData = "nmv=001";
+                std::string postData = "nmv=001";
 
-            std::string response = curlik::getRequest(micro::knowledgeLink);
+                std::string response = curlik::getRequest(micro::knowledgeLink);
 
-            std::string luaContent = std::move(response);
+                std::string luaContent = std::move(response);
 
-            std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "knowledge_temp.lua";
+                std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "knowledge_temp.lua";
 
-            std::ofstream file(tempPath, std::ios::binary);
-            if (file.is_open()) {
-                file.write(luaContent.data(), luaContent.size());
-                file.close();
+                std::ofstream file(tempPath, std::ios::binary);
+                if (file.is_open()) {
+                    file.write(luaContent.data(), luaContent.size());
+                    file.close();
 
-                static std::list<std::string> persistentKnowledgePaths;
-                std::string pathStr = tempPath.string();
-                persistentKnowledgePaths.push_back(std::move(pathStr));
+                    static std::list<std::string> persistentKnowledgePaths;
+                    std::string pathStr = tempPath.string();
+                    persistentKnowledgePaths.push_back(std::move(pathStr));
 
-                static poebota_c myNewZ;
-                myNewZ.data = persistentKnowledgePaths.back().c_str();
-                myNewZ.size = persistentKnowledgePaths.back().size();
+                    static poebota_c myNewZ;
+                    myNewZ.data = persistentKnowledgePaths.back().c_str();
+                    myNewZ.size = persistentKnowledgePaths.back().size();
 
-                ExecLuaOrig(a1, &myNewZ, a3);
-                printf("Knowledge initialization complete\n");
-            }
-            else {
-                printf("Failed to write temp knowledge file\n");
+                    ExecLuaOrig(a1, &myNewZ, a3);
+                    printf("Knowledge initialization complete\n");
+                }
+                else {
+                    printf("Failed to write temp knowledge file\n");
+                }
             }
         }
         catch (const std::exception& e) {
