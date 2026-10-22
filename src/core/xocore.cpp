@@ -48,15 +48,15 @@ struct PatternConfig {
     std::string vcinematic_editor = "40 38 35 ? ? ? ? 74 ? 48 39 35 ? ? ? ? 74 ? 48 8B 94 24";
     std::string vcar_physics_imgui = "80 3D ? ? ? ? ? 0F 84 ? ? ? ? 80 3D ? ? ? ? ? 48 89 9C 24 ? ? ? ? 75";
 
-    std::string fGetFileData = "44 88 44 24 18 48 89 54 24 10 55 53 56 57 41 56";
-    std::string fGetFileList = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 20 44 89 44 24 18 55";
+    std::string fGetFileData = "44 88 4C 24 ? 48 89 54 24 ? 55 53 56 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 0F 28 09";
+    std::string fGetFileList = "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 44 89 44 24 ? 55 48 8D AC 24";
     
     std::string fMemoryDeallocate = "48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 48 8B D9 48 85 C9";  //LARGEPENIS //P
     std::string fMemoryDeallocateFallback = "48 83 EC ? 48 85 C9 74 ? 48 83 E1";  //LARGEPENIS //P
     
-    std::string fReadFile = "48 89 5C 24 ? 56 57 41 54 48 83 EC ? 83 B9"; //LARGEPENIS //P
+    std::string fReadFile = "40 53 56 57 48 83 EC 50 83 B9 ? ? ? ? 00 48 8B DA 48 8B F1"; //LARGEPENIS //P
 
-    std::string fReadLua = "48 89 5C 24 ? 48 89 74 24 ? 48 89 4C 24 ? 55 41 54"; //LARGEPENIS //P
+    std::string fReadLua = "48 89 4C 24 ? 55 53 41 54 41 55 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 0F 28 0A 0F 57 C0"; //LARGEPENIS //P
 
     std::string fLuaAddCFunction = "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? ? ? ? ? 48 8B FA 48 8B F1 75"; //LARGEPENIS //P
     std::string fluaL_checklstring = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 49 8B F0 8B EA";
@@ -89,7 +89,7 @@ struct PatternConfig {
     std::string fTurnBackPart = "48 89 6C 24 18 48 89 74 24 20 41 56 48 83 EC 40 48 8B 01";
 
     //ЕНТИТИ
-    std::string vStringTableArray = "48 8B 05 ? ? ? ? 8B D2";
+    std::string vStringTableArray = "48 8B 05 ? ? ? ? 4C 8B D1 44 8B C2 8B D2 48 C1 EA 10 81 E2 FF 0F 00 00 45 0F B7 C8 48 8B 14 D0 8B 41 ? 48 8B 49";
     std::string vEntitiesTable = "4C 8B 0D ? ? ? ? 25";
     std::string vSomeEntitiesMask = "48 8B 35 ? ? ? ? 73";
     std::string fSetPos = "48 89 5C 24 ? 48 89 7C 24 ? 55 48 8D 6C 24 ? 48 81 EC ? ? ? ? 4C 8D 89";
@@ -98,7 +98,7 @@ struct PatternConfig {
     std::string vFovCvar = "66 44 0F 6E 15 ? ? ? ? 45 0F 5B D2 F3 44 0F 59 15";
     std::string fSpawnEntity = "40 53 56 57 48 81 EC ? ? ? ? 81 79";
     std::string fHashDefName = "48 89 6C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49 8B F0 48 8B EA 48 8B F9 4D 85 C0";
-    std::string fSearchDefByHash = "48 8B 05 ?? ?? ?? ?? 4C 8B D1 44 8B C2 49 C1 E8 10 41 81 E0 FF 0F 00 00 44 0F B7 CA 4E 8B 04 C0 8B 41 3C";
+    std::string fSearchDefByHash = "48 8B 05 ? ? ? ? 4C 8B D1 44 8B C2 8B D2 48 C1 EA 10 81 E2 FF 0F 00 00 45 0F B7 C8 48 8B 14 D0 8B 41 ? 48 8B 49";
     std::string vSomeQwordForSearch = "48 8B 35 ? ? ? ? 89 7D";
     // БЫЛО "48 8B 35 ? ? ? ? 73" — БАЙТ-В-БАЙТ совпадало с vQwordForTraceLine ниже,
     // поэтому PatternScan возвращал ПЕРВОЕ совпадение (глобал трейслайна) → нативный
@@ -106,7 +106,7 @@ struct PatternConfig {
     // уникальный геттер мирового контекста ctx (проверен в IDA: fSpawnEntity получает
     // container = *(ctx+0x28)): mov rax,[ctx]; mov rcx,[rax+10h]; inc qword[rcx+4C90h]; ret.
     // OpToAddr(...,3,7) даёт адрес глобала ctx.
-    std::string vQwordForSpawn = "48 8B 05 ? ? ? ? 48 8B 48 10 48 FF 81 90 4C 00 00 C3";
+    std::string vQwordForSpawn = "48 8B 05 ? ? ? ? 48 8B 48 10 48 FF 81 ? ? ? ? C3";
     // Глобал word_142BF2470 (id базового класса Entity), передаётся как a3 в
     // fSpawnEntity. Сигнатура — уникальный сайт `lea r8, word_142BF2470` внутри
     // ReadEntityFromXml: mov [rsp+40],0 ; lea r8,word_142BF2470 ; mov [rsp+38],rax.
@@ -125,13 +125,13 @@ struct PatternConfig {
     std::string fReaderDtor = "48 89 5C 24 ? 57 48 83 EC ? 48 8B D9 E8 ? ? ? ? 33 FF 89 BB";
     //replay
     std::string vPatchReplay = "0F 85 ? ? ? ? F2 0F 10 8B ? ? ? ? C7 83";
-    std::string fStartReplayRecord = "48 89 5C 24 ? 48 89 7C 24 ? 55 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8B 05 ? ? ? ? 48 8B D9";
+    std::string fStartReplayRecord = "48 89 5C 24 ? 48 89 74 24 ? 4C 89 74 24 ? 55 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8B 05 ? ? ? ? 48 8B D9";
     std::string fIsHangar = "40 53 48 83 EC ? 48 8D 99 ? ? ? ? C7 44 24";
     //std::string fLoadLevelX = "48 8B C4 48 89 50 ? 55 53 48 8D A8 ? ? ? ? 48 81 EC ? ? ? ? 83 BA";
     //std::string fGetLocalize = "40 53 48 83 EC ? 8B 1D ? ? ? ? 48 8D 05 ? ? ? ? 0F 29 74 24 ? 48 8D 54 24 ? ? ? ? 48 69 CB ? ? ? ? 66 0F 7F 74 24 ? 48 03 C8 E8 ? ? ? ? 48 85 C0 74 ? FF 40 ? 48 8B 40 ? 48 85 C0";
     std::string fGetLocalizeNames = "48 89 5C 24 ? 55 48 83 EC ? ? ? ? 48 8B E9 0F 28 C8";
     std::string vIsReplayPlaying = "48 8B 05 ? ? ? ? 80 7B";
-    std::string fReadAsset = "44 89 4C 24 ? 44 89 44 24 ? 55 53 57";
+    std::string fReadAsset = "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 8B E9 45 8B E0 4C 8B FA";
     std::string vMagicXmm = "4C 8B 05 ? ? ? ? 8B 8F";
     std::string vCarEditor = "48 8B 05 ? ? ? ? 80 B0";
     std::string vCarEditorMaxEntities = "44 8B 15 ? ? ? ? EB"; //dword
