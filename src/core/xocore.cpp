@@ -134,7 +134,7 @@ struct PatternConfig {
     std::string fReadAsset = "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 45 8B E9 45 8B E0 4C 8B FA";
     std::string vMagicXmm = "4C 8B 05 ? ? ? ? 8B 8F";
     std::string vCarEditor = "48 8B 05 ? ? ? ? 80 B0";
-    std::string vCarEditorMaxEntities = "44 8B 15 ? ? ? ? EB"; //dword
+    std::string vCarEditorMaxEntities = "00 3B 0D ? ? ? ? 73 ? 44 8B C1 8B D1 41 81 E0 FF 07 00 00 48 8B 0D"; //dword
     std::string vCarEditorEntityChunks = "4C 8B 0D ? ? ? ? 25"; //qword
     std::string fPlaceCarPart = "40 53 57 48 83 EC ? C7 44 24 ? ? ? ? ? 0F B6 DA";
     std::string fTakeCarPart = "48 89 74 24 ? 57 48 81 EC ? ? ? ? ? ? 48 8B F9 83 F8";
